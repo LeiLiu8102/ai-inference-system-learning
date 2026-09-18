@@ -23,11 +23,11 @@
 - [ ] **Exit test:** draw the data flow of one attention layer from memory, with shapes, for batch=B, seq=T, d_model=C, heads=H.
 
 ### Week 2 — Llama-style architecture + KV cache
-- [ ] Read the Llama 2 and Llama 3 papers, architecture sections only. Read the RoPE paper (Su et al.) intro and Section 3; read the GQA paper.
-- [ ] Convert your GPT into a Llama-style model: RMSNorm, RoPE, GQA, SwiGLU, no biases. Load real Llama-3.x-1B or Qwen weights into it and verify logits match HuggingFace within tolerance.
-- [ ] Add a KV cache to `generate()`. Time generation with and without it for 512 output tokens.
-- [ ] **Deliverable:** `llama.py` that loads HF weights and matches HF outputs; timing table (no cache vs. cache).
-- [ ] **Exit test:** explain why, without a KV cache, decode cost grows quadratically in sequence length, and what GQA does to KV cache size for Llama-3-8B vs. 70B.
+- [x] Read the Llama 2 and Llama 3 papers, architecture sections only. Read the RoPE paper (Su et al.) intro and Section 3; read the GQA paper.
+- [x] Convert your GPT into a Llama-style model: RMSNorm, RoPE, GQA, SwiGLU, no biases. Load real Llama-3.x-1B or Qwen weights into it and verify logits match HuggingFace within tolerance.
+- [x] Add a KV cache to `generate()`. Time generation with and without it for 512 output tokens.
+- [x] **Deliverable:** `llama.py` that loads HF weights and matches HF outputs; timing table (no cache vs. cache).
+- [x] **Exit test:** explain why, without a KV cache, decode cost grows quadratically in sequence length, and what GQA does to KV cache size for Llama-3-8B vs. 70B.
 
 ### Week 3 — Inference arithmetic and the roofline model
 - [ ] Read: kipply, *Transformer Inference Arithmetic*. Read: Horace He, *Making Deep Learning Go Brrrr From First Principles*. Read: the roofline model (Williams et al., 2009) — the concept, not the whole paper.

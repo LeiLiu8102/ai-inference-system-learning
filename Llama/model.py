@@ -111,13 +111,39 @@ class CausalSelfAttention(nn.Module):
         if not self.flash:
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                               .view(1, 1, config.block_size, config.block_size))
+        # KV cache, off until setup_kv_cache() is called. Not persistent: it is
+        # generation scratch space, never part of a checkpoint.
+        self.register_buffer("k_cache", None, persistent=False)
+        self.register_buffer("v_cache", None, persistent=False)
 
-    def forward(self, x, cos, sin):
+    def setup_kv_cache(self, batch_size, max_seq_len, dtype, device):
+        """
+        Preallocate the cache once, then write into slices of it.
+
+        Shape (B, H_kv, max_seq_len, hs) -- H_kv, not nh: only the KV heads are
+        stored, which is where GQA's memory saving actually lands. The layout
+        matches what attention reads, so no transpose at read time.
+
+        Preallocated rather than torch.cat'ed each step on purpose: cat allocates
+        a new tensor and copies the whole cache every token, which turns decode
+        into O(T^2) memory traffic -- the exact cost the cache exists to remove.
+        """
+        shape = (batch_size, self.n_kv_head, max_seq_len, self.head_size)
+        self.k_cache = torch.zeros(shape, dtype=dtype, device=device)
+        self.v_cache = torch.zeros(shape, dtype=dtype, device=device)
+
+    def reset_kv_cache(self):
+        self.k_cache = None
+        self.v_cache = None
+
+    def forward(self, x, cos, sin, start_pos=0):
         """
         cos, sin: (T, hs//2), the RoPE tables already sliced to this call's positions
+        start_pos: absolute position of x[:, 0]. Nonzero only when reading a cache.
 
         FLOPs per head:
-        1. q@K.T, att@v -> O(T^2 * hs)   -- unchanged by GQA, every query still attends
+        1. q@K.T, att@v -> O(T * kv_len * hs)  -- with a cache and T=1 this is
+           O(kv_len * hs) per step instead of O(kv_len^2 * hs) for a full re-run
         2. projection self.c_attn(x), self.c_proj -> O(TC^2)
            the K and V halves of c_attn shrink by n_rep
         3. RoPE -> O(T * hs), rounding error next to the above, but a separate
@@ -135,31 +161,56 @@ class CausalSelfAttention(nn.Module):
         q = apply_rope(q, cos, sin, self.rope_interleaved) # (B, nh, T, hs)
         k = apply_rope(k, cos, sin, self.rope_interleaved) # (B, H_kv, T, hs)
 
+        if self.k_cache is not None:
+            # store the *rotated* keys. Valid because R_m^T R_n = R_{n-m}: a key
+            # rotated once by its own absolute position stays correct as the query
+            # position advances, so cached entries are never revisited.
+            self.k_cache[:B, :, start_pos:start_pos + T] = k
+            self.v_cache[:B, :, start_pos:start_pos + T] = v
+            k = self.k_cache[:B, :, :start_pos + T] # (B, H_kv, kv_len, hs)
+            v = self.v_cache[:B, :, :start_pos + T] # (B, H_kv, kv_len, hs)
+
+        # is_causal aligns its mask to the top-left of a (T, kv_len) score matrix,
+        # so it is only correct when T == kv_len. With a cache it usually is not.
+        kv_len = k.size(2)
+        if kv_len == T:
+            attn_mask, is_causal = None, True # plain prefill, or training
+        elif T == 1:
+            attn_mask, is_causal = None, False # decode: the one query sees all of the cache
+        else:
+            # chunked prefill: query i sits at absolute position start_pos + i
+            q_pos = torch.arange(start_pos, start_pos + T, device=x.device).unsqueeze(1) # (T, 1)
+            k_pos = torch.arange(kv_len, device=x.device).unsqueeze(0)                   # (1, kv_len)
+            attn_mask, is_causal = k_pos <= q_pos, False # (T, kv_len) True = attend
+
         if self.flash and _SDPA_GQA:
             # the kernel broadcasts KV heads internally, no expansion allocated
             y = torch.nn.functional.scaled_dot_product_attention(q, k, v,
-                                                                 attn_mask=None,
+                                                                 attn_mask=attn_mask,
                                                                  dropout_p=self.dropout if self.training else 0,
-                                                                 is_causal=True,
+                                                                 is_causal=is_causal,
                                                                  enable_gqa=self.n_rep > 1)
         else:
             # everything below needs nh KV heads to line up with q on dim 1
-            k = repeat_kv(k, self.n_rep) # (B, H_kv, T, hs) -> (B, nh, T, hs)
-            v = repeat_kv(v, self.n_rep) # (B, H_kv, T, hs) -> (B, nh, T, hs)
+            k = repeat_kv(k, self.n_rep) # (B, H_kv, kv_len, hs) -> (B, nh, kv_len, hs)
+            v = repeat_kv(v, self.n_rep) # (B, H_kv, kv_len, hs) -> (B, nh, kv_len, hs)
             if self.flash:
                 y = torch.nn.functional.scaled_dot_product_attention(q, k, v,
-                                                                     attn_mask=None,
+                                                                     attn_mask=attn_mask,
                                                                      dropout_p=self.dropout if self.training else 0,
-                                                                     is_causal=True)
+                                                                     is_causal=is_causal)
             else:
-                # (B, nh, T, hs) @ (B, nh, hs, T) -> (B, nh, T, T)
+                # (B, nh, T, hs) @ (B, nh, hs, kv_len) -> (B, nh, T, kv_len)
                 # att[b, h, i, j]: the dot product of query i and key j
                 att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-                #
-                att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf')) # use :T to crop
-                att = F.softmax(att, dim=-1) # (B, nh, T, T)
-                att = self.attn_dropout(att) # (B, nh, T, T)
-                y = att @ v # weighted sum of v: (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
+                if is_causal:
+                    att = att.masked_fill(self.bias[:,:,:T,:T] == 0, float('-inf')) # use :T to crop
+                elif attn_mask is not None:
+                    att = att.masked_fill(~attn_mask, float('-inf'))
+                # T == 1 with a cache needs no mask: every cached key is in the past
+                att = F.softmax(att, dim=-1) # (B, nh, T, kv_len)
+                att = self.attn_dropout(att) # (B, nh, T, kv_len)
+                y = att @ v # weighted sum of v: (B, nh, T, kv_len) @ (B, nh, kv_len, hs) -> (B, nh, T, hs)
 
         # merge heads
         y = y.transpose(1, 2).contiguous().view(B, T, C) # (B, nh, T, hs) -> (B, T, nh, hs) -> (B, T, C)
@@ -232,8 +283,8 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config)
         self.ln_2 = RMSNorm(config.n_embd, eps=config.norm_eps)
         self.mlp = SwiGLU(config)
-    def forward(self, x, cos, sin):
-        x = x + self.attn(self.ln_1(x), cos, sin)
+    def forward(self, x, cos, sin, start_pos=0):
+        x = x + self.attn(self.ln_1(x), cos, sin, start_pos)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -306,15 +357,20 @@ class GPT(nn.Module):
         if isinstance(module, nn.Linear) or isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0, std=0.02)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, start_pos=0):
+        """
+        start_pos: absolute position of idx[:, 0]. 0 for training and for prefill;
+        during cached decode idx is one token wide and start_pos advances by 1.
+        """
         b, t = idx.size() # batch_size, sequence_length
-        assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
+        assert start_pos + t <= self.config.block_size, \
+            f"Cannot forward positions {start_pos}..{start_pos+t-1}, block size is only {self.config.block_size}"
         tok_emb = self.transformer.wte(idx) # (B, T, C)
         x = self.transformer.drop(tok_emb) # (B, T, C), no position added here any more
-        # positions 0..t-1; with a KV cache this would be cos[start:start+t] instead
-        cos, sin = self.rope_cos[:t], self.rope_sin[:t] # (t, hs//2)
+        # the slice is the only thing that tells RoPE where these tokens are
+        cos, sin = self.rope_cos[start_pos:start_pos+t], self.rope_sin[start_pos:start_pos+t] # (t, hs//2)
         for block in self.transformer.h:
-            x = block(x, cos, sin)
+            x = block(x, cos, sin, start_pos)
         x = self.transformer.ln_f(x)
 
         if targets is not None:
@@ -436,19 +492,70 @@ class GPT(nn.Module):
         mfu = flops_achieved / flops_promised
         return mfu
 
+    def setup_kv_cache(self, batch_size, max_seq_len, dtype=None, device=None):
+        """
+        Allocate a KV cache in every layer. Total bytes:
+          2 * n_layer * batch_size * n_kv_head * hs * max_seq_len * dtype_size
+        For Llama-3-8B in BF16 that is 128 KiB per token, all of it re-read on
+        every decode step, which is why decode is memory-bound.
+        """
+        p = next(self.parameters())
+        dtype = p.dtype if dtype is None else dtype
+        device = p.device if device is None else device
+        assert max_seq_len <= self.config.block_size, \
+            f"cache of {max_seq_len} exceeds block_size {self.config.block_size}"
+        for block in self.transformer.h:
+            block.attn.setup_kv_cache(batch_size, max_seq_len, dtype, device)
+
+    def reset_kv_cache(self):
+        for block in self.transformer.h:
+            block.attn.reset_kv_cache()
+
     @torch.no_grad()
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
-        for _ in range(max_new_tokens):
-            # Crop to block_size (max window size)
-            idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
-            logits, _ = self(idx_cond) # [B, T, vocab_size]
-            # Inference, only needs the last token
-            logits = logits[:, -1, :] / temperature # [B, vocab_size]
-            if top_k is not None:
-                # highest logits in each request
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
-                logits[logits < v[:, [-1]]] = -float("inf")
-            probs = F.softmax(logits, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
-            idx = torch.cat((idx, idx_next), dim=1)
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, use_cache=True):
+        """
+        use_cache=False is the nanoGPT loop: re-run the whole prefix every step, so
+        step t costs O(t^2) attention and re-projects every earlier token. Total
+        work over N tokens is O(N^3) in attention.
+        use_cache=True prefills once, then feeds one token per step: O(t) attention
+        per step, O(N^2) total. Same output, and there is a test for that below.
+        """
+        if not use_cache:
+            for _ in range(max_new_tokens):
+                # Crop to block_size (max window size)
+                idx_cond = idx if idx.size(1) <= self.config.block_size else idx[:, -self.config.block_size:]
+                logits, _ = self(idx_cond) # [B, T, vocab_size]
+                # Inference, only needs the last token
+                logits = logits[:, -1, :] / temperature # [B, vocab_size]
+                if top_k is not None:
+                    # highest logits in each request
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
+                    logits[logits < v[:, [-1]]] = -float("inf")
+                probs = F.softmax(logits, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+                idx = torch.cat((idx, idx_next), dim=1)
+            return idx
+
+        B, T0 = idx.size()
+        # no eviction here: the cache is indexed by absolute position, so a sliding
+        # window would need every entry re-rotated. That is a later exercise.
+        assert T0 + max_new_tokens <= self.config.block_size, \
+            f"prompt {T0} + {max_new_tokens} new tokens exceeds block_size {self.config.block_size}"
+        self.setup_kv_cache(B, T0 + max_new_tokens)
+        try:
+            logits, _ = self(idx, start_pos=0) # prefill: fills cache positions 0..T0-1
+            for i in range(max_new_tokens):
+                logits = logits[:, -1, :] / temperature # [B, vocab_size]
+                if top_k is not None:
+                    # highest logits in each request
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
+                    logits[logits < v[:, [-1]]] = -float("inf")
+                probs = F.softmax(logits, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+                idx = torch.cat((idx, idx_next), dim=1)
+                if i + 1 < max_new_tokens:
+                    # decode: only the new token, sitting at the end of the sequence
+                    logits, _ = self(idx_next, start_pos=idx.size(1) - 1)
+        finally:
+            self.reset_kv_cache() # do not leave scratch memory pinned on the device
         return idx
