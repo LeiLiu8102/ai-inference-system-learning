@@ -17,10 +17,10 @@
 
 ### Week 1 — GPT from scratch
 - [x] Karpathy, *Let's build GPT: from scratch, in code* (video) + `nanoGPT` repo. Type it out, don't copy-paste.
-- [ ] Train the tiny Shakespeare model on your GPU. Then read `model.py` line by line and annotate tensor shapes on every line.
+- [x] Train the tiny Shakespeare model on your GPU. Then read `model.py` line by line and annotate tensor shapes on every line.
 - [ ] Read: Jay Alammar, *The Illustrated Transformer* (as a reference, not a primary).
-- [ ] **Deliverable:** your own `gpt.py` with shape comments. Generated Shakespeare.
-- [ ] **Exit test:** draw the data flow of one attention layer from memory, with shapes, for batch=B, seq=T, d_model=C, heads=H.
+- [x] **Deliverable:** your own `gpt.py` with shape comments. Generated Shakespeare.
+- [x] **Exit test:** draw the data flow of one attention layer from memory, with shapes, for batch=B, seq=T, d_model=C, heads=H.
 
 ### Week 2 — Llama-style architecture + KV cache
 - [x] Read the Llama 2 and Llama 3 papers, architecture sections only. Read the RoPE paper (Su et al.) intro and Section 3; read the GQA paper.

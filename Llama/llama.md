@@ -81,6 +81,7 @@ RMSNorm is chosen for stability and simplicity, not speed.
 * so: same params, same FLOPs, buys a gate. Costs 3 smaller GEMMs vs 2 larger ones
 
 
+## KV Cache
 explain why, without a KV cache, decode cost grows quadratically in sequence length, and what GQA does to KV cache size for Llama-3-8B vs. 70B.
 
 Without a KV cache, each decode step need to process the whole sequence.
@@ -108,3 +109,5 @@ GQA on KV cache size, BF16 (`2 * n_layer * n_kv_head * hs * 2` bytes/token):
   the cache from growing as fast as the model.
 * at 8K context, 70B: 320 KiB * 8192 = 2.5 GiB per sequence. Without GQA, 20 GiB.
 
+
+https://kipp.ly/p/transformer-inference-arithmetic
