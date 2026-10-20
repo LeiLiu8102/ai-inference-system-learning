@@ -109,5 +109,12 @@ GQA on KV cache size, BF16 (`2 * n_layer * n_kv_head * hs * 2` bytes/token):
   the cache from growing as fast as the model.
 * at 8K context, 70B: 320 KiB * 8192 = 2.5 GiB per sequence. Without GQA, 20 GiB.
 
+每次 forward 都是：计算 [cached_len, device_len) 这段 token，attention 看 [0, device_len)。
+
+情况	cached_len	extend_len
+普通 prefill，无命中	0	整个 prompt
+prefill，前缀命中 10	10	prompt − 10
+chunked prefill 的第二块	第一块的长度	第二块的长度
+decode	之前所有 token	1
 
 https://kipp.ly/p/transformer-inference-arithmetic
