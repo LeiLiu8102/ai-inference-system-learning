@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transformer 推理：维度 · 计算量 · Roofline</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f7;
+  --surface-1: #fcfcfb;
+  --surface-2: #f0efec;
+  --text-primary: #0b0b0b;
+  --text-secondary: #52514e;
+  --muted: #898781;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --border: rgba(11,11,11,0.10);
+  --s1: #2a78d6;   /* position-wise / MLP */
+  --s2: #eb6834;   /* attention (跨 token) */
+  --s3: #1baf7a;   /* k, v / KV cache / 投影 */
+  --wasted: #c3c2b7;
+  --wash: rgba(42,120,214,0.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #242423;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+    --wasted: #55544f; --wash: rgba(57,135,229,0.14);
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface-1: #1a1a19; --surface-2: #242423;
+  --text-primary: #f0efec; --text-secondary: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+  --wasted: #55544f; --wash: rgba(57,135,229,0.14);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root {
+  background: var(--page); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "PingFang SC", sans-serif;
+}
+.wrap { max-width: 1080px; margin: 0 auto; padding: 24px 20px 64px; }
+header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+h1 { font-size: 22px; margin: 0; font-weight: 600; }
+.sub { color: var(--text-secondary); margin: 4px 0 0; }
+.spacer { flex: 1; }
+button, select, input { font: inherit; color: inherit; }
+.btn {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 12px; cursor: pointer;
+}
+.btn:hover { background: var(--surface-2); }
+.btn[aria-pressed="true"], .btn[aria-selected="true"] {
+  background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary);
+}
+.tabs { display: flex; gap: 8px; margin: 20px 0 16px; flex-wrap: wrap; }
+.tabs .btn { padding: 8px 14px; }
+.card {
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+  padding: 16px 18px; margin-bottom: 14px;
+}
+.row { display: flex; gap: 12px 20px; align-items: center; flex-wrap: wrap; }
+.row label { color: var(--text-secondary); display: flex; align-items: center; gap: 8px; }
+.seg { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--text-secondary); font-size: 13px; margin-top: 10px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; margin-right: 6px; }
+.legend i.line { height: 2px; width: 16px; border-radius: 1px; vertical-align: 3px; }
+.legend i.ghost { border: 1px solid var(--axis); background: transparent; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--text-secondary); font-size: 12px; }
+svg .ink { fill: var(--text-primary); }
+svg .mut { fill: var(--muted); }
+.steps { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+.steps .btn { font-size: 13px; padding: 4px 10px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 820px) { .grid3, .grid2 { grid-template-columns: 1fr; } }
+.k { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.v { font-size: 15px; }
+.v code, .note code, td code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 13px; }
+.badge { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px; background: var(--surface-2); color: var(--text-secondary); margin-left: 8px; }
+.note { color: var(--text-secondary); }
+.note b { color: var(--text-primary); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+td.num, th.num { text-align: right; }
+.stat .v { font-size: 20px; font-weight: 600; }
+.recall ol { margin: 6px 0 0; padding-left: 20px; }
+.recall li { margin: 6px 0; }
+#tip {
+  position: fixed; pointer-events: none; z-index: 10; display: none;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.12); font-size: 13px; min-width: 140px;
+}
+#tip .r { display: flex; align-items: center; gap: 8px; }
+#tip .r i { width: 12px; height: 2px; display: inline-block; }
+#tip .r b { font-weight: 600; }
+#tip .r span { color: var(--text-secondary); }
+#tip .h { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+input[type=range] { width: 160px; }
+.hidden { display: none !important; }
+</style>
+</head>
+<body class="viz-root">
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Transformer 推理：维度 · 计算量 · Roofline</h1>
+      <p class="sub">对照 nanoGPT/model.py 和 Llama/model.py。竖条 = 一个 token 的 C 维向量。</p>
+    </div>
+    <div class="spacer"></div>
+    <button class="btn" id="theme">切换深色 / 浅色</button>
+  </header>
+
+  <div class="tabs" role="tablist">
+    <button class="btn" role="tab" data-tab="flow" aria-selected="true">① 一个 Block 里的 shape 流</button>
+    <button class="btn" role="tab" data-tab="flops">② 计算量花在哪</button>
+    <button class="btn" role="tab" data-tab="roof">③ Roofline：为什么 decode 是 memory-bound</button>
+  </div>
+
+  <!-- ① shape flow -->
+  <section id="tab-flow">
+    <div class="card">
+      <div class="row">
+        <div class="seg" id="flow-modes"></div>
+        <label>序列长度 T <input type="range" id="flow-T" min="3" max="10" value="6"><span id="flow-T-v">6</span></label>
+        <div class="spacer"></div>
+        <button class="btn" id="flow-prev" aria-label="上一步">◀</button>
+        <button class="btn" id="flow-play">▶ 播放</button>
+        <button class="btn" id="flow-next" aria-label="下一步">▶|</button>
+      </div>
+      <div class="steps" id="flow-steps"></div>
+      <div class="legend">
+        <span><i style="background:var(--s1)"></i>计算了，结果有用</span>
+        <span><i style="background:var(--wasted)"></i>计算了，结果被丢掉（重算）</span>
+        <span><i class="ghost"></i>这一步不计算</span>
+        <span><i style="background:var(--s3)"></i>k / v（会写进 KV cache）</span>
+        <span><i class="line" style="background:var(--s2)"></i>attention：token 之间交换信息</span>
+      </div>
+      <svg id="flow-svg" viewBox="0 0 900 420" role="img" aria-label="Block 内每一步的 token 维度动画"></svg>
+    </div>
+    <div class="grid3">
+      <div class="card"><div class="k">形状</div><div class="v" id="flow-shape"></div></div>
+      <div class="card"><div class="k">本步计算量（N = 本步实际计算的 token 数）</div><div class="v" id="flow-flops"></div></div>
+      <div class="card"><div class="k">代码</div><div class="v" id="flow-code"></div></div>
+    </div>
+    <div class="card note" id="flow-note"></div>
+  </section>
+
+  <!-- ② FLOPs breakdown -->
+  <section id="tab-flops" class="hidden">
+    <div class="card">
+      <div class="row">
+        <label>模型 <select id="fl-model"></select></label>
+        <label>上下文长度 L <input type="range" id="fl-L" min="7" max="17" step="0.5" value="10"><span id="fl-L-v"></span></label>
+      </div>
+      <p class="note" style="margin:12px 0 4px">每个 token、每一层的 forward FLOPs 由哪几块组成（1 次乘加 = 2 FLOPs）</p>
+      <svg id="fl-bar" viewBox="0 0 900 90" role="img" aria-label="每 token 每层 FLOPs 构成"></svg>
+      <div class="legend">
+        <span><i style="background:var(--s3)"></i>attention 投影 W_qkv + W_o（position-wise）</span>
+        <span><i style="background:var(--s2)"></i>attention 核心 q·kᵀ 和 att·v（跨 token）</span>
+        <span><i style="background:var(--s1)"></i>MLP（position-wise）</span>
+      </div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <table id="fl-table"></table>
+        <p class="note" id="fl-cross" style="margin-bottom:0"></p>
+      </div>
+      <div class="card">
+        <div class="k">attention 核心占比 vs 上下文长度 L</div>
+        <svg id="fl-share" viewBox="0 0 480 260" role="img" aria-label="attention 核心 FLOPs 占比随 L 变化"></svg>
+      </div>
+    </div>
+  </section>
+
+  <!-- ③ roofline -->
+  <section id="tab-roof" class="hidden">
+    <div class="card">
+      <div class="row">
+        <div class="seg" id="rf-phase"></div>
+        <label>GPU <select id="rf-gpu"></select></label>
+        <label>模型 <select id="rf-model"></select></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>batch B <input type="range" id="rf-B" min="0" max="10" step="1" value="0"><span id="rf-B-v"></span></label>
+        <label><span id="rf-T-k">上下文 L</span> <input type="range" id="rf-T" min="4" max="15" step="1" value="10"><span id="rf-T-v"></span></label>
+        <span class="note" id="rf-N"></span>
+      </div>
+    </div>
+    <div class="grid3">
+      <div class="card stat"><div class="k">MLP 算术强度</div><div class="v" id="rf-ai"></div><div class="note" id="rf-ai2"></div></div>
+      <div class="card stat"><div class="k">MLP 理想算力利用率</div><div class="v" id="rf-util"></div><div class="note" id="rf-util2"></div></div>
+      <div class="card stat"><div class="k">attention 核心算术强度</div><div class="v" id="rf-att"></div><div class="note" id="rf-att2"></div></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="k">Roofline（log-log）：可达算力 = min(峰值, 带宽 × 算术强度)</div>
+        <svg id="rf-svg" viewBox="0 0 480 320" role="img" aria-label="roofline 图"></svg>
+        <div class="legend">
+          <span><i style="background:var(--s1);border-radius:50%"></i>MLP matmul</span>
+          <span><i style="background:var(--s2);border-radius:50%"></i>attention 核心</span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="k">一层 MLP 的耗时 vs N（理想 roofline 估算）</div>
+        <svg id="lat-svg" viewBox="0 0 480 320" role="img" aria-label="MLP 耗时随 N 变化"></svg>
+        <div class="legend">
+          <span><i class="line" style="background:var(--s1)"></i>每一步的时间</span>
+          <span><i class="line" style="background:var(--s3)"></i>摊到每个 token 的时间</span>
+        </div>
+      </div>
+    </div>
+    <div class="card note" id="rf-note"></div>
+  </section>
+
+  <div class="card recall">
+    <div class="k">速记卡（看到 C、T、B、L 时脑子里要浮现的画面）</div>
+    <ol>
+      <li><b>竖条图</b>：<code>(B, T, C)</code> = B×T 根竖条，每根高 C。position-wise 层（LayerNorm、所有 Linear、MLP、GELU、残差）= 同一个 W 扇出到每根竖条，<b>竖条之间没有连线</b>。</li>
+      <li>整个 Block 里<b>只有 attention 的 q·kᵀ / att·v 跨竖条</b>。KV cache 存的就是跨竖条要用的 k、v，所以有了它，其余层都只需算新 token 那 1 根。</li>
+      <li>每 token 每层：参数 <code>12C²</code>（attn 4C² + MLP 8C²），forward FLOPs ≈ <code>2 × 参数 = 24C²</code>，再加 attention 核心 <code>4·L·C</code>。训练 ≈ forward × 3。</li>
+      <li>一次 matmul 的<b>算术强度 ≈ N</b>（一起读同一份权重的 token 数）。decode：N = B；prefill / 训练：N = B·T。N 低于 ridge（A100 ≈ 150）就是 memory-bound。</li>
+      <li>decode 时 attention 核心的算术强度 ≈ 1，<b>不随 B 增长</b>：每个 request 读的是自己的 KV cache，没有字节被复用。</li>
+    </ol>
+  </div>
+</div>
+<div id="tip" role="tooltip"></div>
+
+<script>
+const $ = q => document.querySelector(q);
+const NS = 'http://www.w3.org/2000/svg';
+function S(tag, attrs = {}, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function T_(parent, x, y, str, attrs = {}) {
+  const t = S('text', { x, y, ...attrs }, parent);
+  t.textContent = str;
+  return t;
+}
+function H(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+function compact(v) {
+  const a = Math.abs(v);
+  const f = (x, u) => (x >= 100 ? x.toFixed(0) : (x >= 10 ? x.toFixed(1) : x.toFixed(2)).replace(/\.?0+$/, '')) + u;
+  if (a >= 1e12) return f(v / 1e12, 'T');
+  if (a >= 1e9) return f(v / 1e9, 'G');
+  if (a >= 1e6) return f(v / 1e6, 'M');
+  if (a >= 1e3) return f(v / 1e3, 'K');
+  if (a >= 1) return f(v, '');
+  return v.toPrecision(2);
+}
+// bar with 4px rounded data-end (top), square at the baseline
+function barPath(x, yb, w, h, r = 4) {
+  r = Math.min(r, h / 2, w / 2);
+  const yt = yb - h;
+  return `M${x},${yb}L${x},${yt + r}Q${x},${yt} ${x + r},${yt}L${x + w - r},${yt}Q${x + w},${yt} ${x + w},${yt + r}L${x + w},${yb}Z`;
+}
+const logScale = (d0, d1, r0, r1) => v => r0 + (Math.log(v) - Math.log(d0)) / (Math.log(d1) - Math.log(d0)) * (r1 - r0);
+const invLog = (d0, d1, r0, r1) => p => Math.exp(Math.log(d0) + (p - r0) / (r1 - r0) * (Math.log(d1) - Math.log(d0)));
+
+// ---------- tooltip ----------
+const tip = $('#tip');
+function showTip(ev, head, rows) {
+  tip.replaceChildren();
+  if (head) tip.appendChild(H('div', head, 'h'));
+  for (const r of rows) {
+    const d = H('div', null, 'r');
+    if (r.color) { const i = H('i'); i.style.background = r.color; d.appendChild(i); }
+    d.appendChild(H('b', r.value));
+    d.appendChild(H('span', r.label));
+    tip.appendChild(d);
+  }
+  tip.style.display = 'block';
+  const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX + pad, y = ev.clientY + pad;
+  if (x + w > innerWidth - 8) x = ev.clientX - w - pad;
+  if (y + h > innerHeight - 8) y = ev.clientY - h - pad;
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+const hideTip = () => { tip.style.display = 'none'; };
+function svgPoint(svg, ev) {
+  const p = svg.createSVGPoint(); p.x = ev.clientX; p.y = ev.clientY;
+  return p.matrixTransform(svg.getScreenCTM().inverse());
+}
+
+// ---------- theme & tabs ----------
+$('#theme').onclick = () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  root.dataset.theme = dark ? 'light' : 'dark';
+};
+document.querySelectorAll('[role=tab]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('[role=tab]').forEach(x => x.setAttribute('aria-selected', x === b));
+  for (const id of ['flow', 'flops', 'roof']) $('#tab-' + id).classList.toggle('hidden', id !== b.dataset.tab);
+});
+
+// =====================================================================
+// ① shape flow
+// =====================================================================
+const MODES = {
+  train:   '训练 forward',
+  prefill: 'Prefill',
+  nocache: 'Decode · 无 cache（nanoGPT）',
+  cache:   'Decode · KV cache（Llama）',
+};
+const STEPS = [
+  { id: 'embed', name: 'embedding', kind: 'pw', out: 1 },
+  { id: 'ln1',   name: 'ln_1', kind: 'pw', out: 1 },
+  { id: 'qkv',   name: 'c_attn → q,k,v', kind: 'pw', out: 3, w: [1, 3, 'W_qkv', '(C, 3C)'], per: '2·C·3C = 6C²' },
+  { id: 'attn',  name: 'attention', kind: 'mix', out: 1 },
+  { id: 'proj',  name: 'c_proj + 残差', kind: 'pw', out: 1, w: [1, 1, 'W_o', '(C, C)'], per: '2·C·C = 2C²' },
+  { id: 'fc',    name: 'ln_2 → c_fc → GELU', kind: 'pw', out: 4, w: [1, 4, 'W_fc', '(C, 4C)'], per: '2·C·4C = 8C²' },
+  { id: 'cproj', name: 'mlp.c_proj + 残差', kind: 'pw', out: 1, w: [4, 1, 'W_proj', '(4C, C)'], per: '2·4C·C = 8C²' },
+  { id: 'head',  name: 'ln_f → lm_head', kind: 'pw', out: 'V', w: [1, 7, 'lm_head', '(C, V)'], per: '2·C·V' },
+];
+const st = { mode: 'cache', T: 6, step: 0, playing: false, t0: 0, timer: null };
+
+function tokState(mode, i, T, id) {
+  const last = i === T - 1;
+  if (id === 'head') {
+    if (mode === 'train') return 'active';
+    return last ? 'active' : (mode === 'cache' ? 'idle' : 'skip');
+  }
+  if (mode === 'train' || mode === 'prefill') return 'active';
+  if (mode === 'nocache') return last ? 'active' : 'wasted';
+  return last ? 'active' : 'idle';
+}
+function kvVisible(mode, i, T, si) {
+  if (mode === 'cache') return i < T - 1 || si >= 2;
+  if (mode === 'prefill') return si >= 2;
+  return false;
+}
+
+const U = 32;  // px per C
+const hOf = o => o === 'V' ? 180 : o === 3 ? 3 * U + 4 : o * U;
+
+function renderFlow(p) {
+  const svg = $('#flow-svg'); svg.replaceChildren();
+  const { mode, T } = st, step = STEPS[st.step], si = st.step;
+  const ease = 1 - Math.pow(1 - Math.min(1, p), 3);
+  const X0 = 310, XW = 570, base = 320;
+  const slot = Math.min(60, XW / T), bw = 22;
+  const cx = i => X0 + slot * (i + 0.5);
+  const states = [...Array(T).keys()].map(i => tokState(mode, i, T, step.id));
+  const H0 = hOf(step.out);
+
+  // baseline
+  S('line', { x1: X0 - 10, x2: X0 + XW, y1: base, y2: base, style: 'stroke:var(--axis)' }, svg);
+
+  // ----- left panel -----
+  if (step.w) {
+    const [r, c, nm, dims] = step.w, wu = 18;
+    const w = c * wu, h = r * wu, x = 150 - w / 2, y = 170 - h / 2;
+    T_(svg, 150, y - 26, `${nm}  ${dims}`, { 'text-anchor': 'middle', class: 'ink', 'font-size': 13 });
+    S('rect', { x, y, width: w, height: h, rx: 3, style: 'fill:var(--wash);stroke:var(--s1);stroke-width:1.5' }, svg);
+    if (step.id === 'head') T_(svg, x + w - 4, y + h / 2 + 4, 'V ≈ 50K', { 'text-anchor': 'end', 'font-size': 11 });
+    T_(svg, 150, y + h + 22, '所有 token 共用同一个 W', { 'text-anchor': 'middle' });
+    T_(svg, 150, y + h + 40, '权重只读一次，被 N 个 token 复用', { 'text-anchor': 'middle', class: 'mut' });
+    // fan-out: the same W applied to every computed column, no links between columns
+    states.forEach((s, i) => {
+      if (s !== 'active' && s !== 'wasted') return;
+      const tx = cx(i), ty = base - H0 * ease - 8;
+      S('line', { x1: x + w, y1: y + h / 2, x2: x + w + (tx - x - w) * ease, y2: y + h / 2 + (ty - y - h / 2) * ease,
+        style: `stroke:var(--muted);stroke-width:1;opacity:${s === 'active' ? 0.7 : 0.35}` }, svg);
+    });
+  } else if (step.id === 'embed') {
+    S('rect', { x: 110, y: 110, width: 36, height: 100, rx: 3, style: 'fill:var(--wash);stroke:var(--s1);stroke-width:1.5' }, svg);
+    T_(svg, 128, 98, 'wte (V, C)', { 'text-anchor': 'middle', class: 'ink', 'font-size': 13 });
+    T_(svg, 128, 236, '按 token id 查表（gather）', { 'text-anchor': 'middle' });
+    T_(svg, 128, 254, '+ wpe[pos]，不是 matmul', { 'text-anchor': 'middle', class: 'mut' });
+    if (mode === 'cache') T_(svg, 128, 280, `pos = start_pos = ${T - 1}`, { 'text-anchor': 'middle', class: 'ink' });
+  } else if (step.id === 'ln1') {
+    T_(svg, 150, 150, '没有大矩阵', { 'text-anchor': 'middle', class: 'ink', 'font-size': 13 });
+    T_(svg, 150, 172, 'γ, β 形状都是 (C,)', { 'text-anchor': 'middle' });
+    T_(svg, 150, 194, '每根竖条自己算 mean / var', { 'text-anchor': 'middle', class: 'mut' });
+  } else if (step.id === 'attn') {
+    const cell = Math.min(20, 200 / T), mx = 150 - cell * T / 2, my = 80;
+    T_(svg, mx + cell * T / 2, my - 22, 'key j →', { 'text-anchor': 'middle', class: 'mut' });
+    T_(svg, mx - 8, my + cell * T / 2, 'query i', { 'text-anchor': 'end', class: 'mut' });
+    for (let j = 0; j < T; j++) {
+      const fromCache = mode === 'cache' && j < T - 1;
+      S('rect', { x: mx + j * cell + 1, y: my - 10, width: cell - 2, height: 6, rx: 2,
+        style: `fill:var(--s3);opacity:${mode === 'train' || mode === 'nocache' ? 0 : 1}` }, svg);
+      if (fromCache && j === 0) T_(svg, mx + cell * T + 6, my - 4, '← k,v 来自 cache', { 'font-size': 11 });
+    }
+    let shown = 0;
+    for (let i = 0; i < T; i++) {
+      for (let j = 0; j <= i; j++) {
+        const rowState = mode === 'train' || mode === 'prefill' ? 'active' : (i === T - 1 ? 'active' : mode === 'nocache' ? 'wasted' : 'none');
+        if (rowState === 'none') {
+          S('rect', { x: mx + j * cell + 1, y: my + i * cell + 1, width: cell - 2, height: cell - 2, rx: 2,
+            style: 'fill:none;stroke:var(--grid)' }, svg);
+          continue;
+        }
+        shown++;
+        S('rect', { x: mx + j * cell + 1, y: my + i * cell + 1, width: cell - 2, height: cell - 2, rx: 2,
+          style: `fill:${rowState === 'active' ? 'var(--s2)' : 'var(--wasted)'};opacity:${ease}` }, svg);
+      }
+    }
+    const ly = my + cell * T + 24;
+    const msg = {
+      train:   [`T×T 的下三角（causal）`, `≈ 4·T²·C FLOPs，causal 实际约一半`],
+      prefill: [`和训练一样：T×T 下三角`, `顺便把 T 个 k,v 写进 cache`],
+      nocache: [`又算了一遍整个 T×T`, `但只有最后一行是新的`],
+      cache:   [`只有 1 行：1 个 query × T 个 key`, `4·T·C FLOPs，k,v 直接从 cache 读`],
+    }[mode];
+    T_(svg, 150, ly, msg[0], { 'text-anchor': 'middle', class: 'ink' });
+    T_(svg, 150, ly + 18, msg[1], { 'text-anchor': 'middle', class: 'mut' });
+  }
+
+  // ----- token columns -----
+  states.forEach((s, i) => {
+    const x = cx(i) - bw / 2;
+    if (s === 'idle' || s === 'skip') {
+      S('rect', { x: x + 0.5, y: base - U + 0.5, width: bw - 1, height: U - 1, rx: 3, style: 'fill:none;stroke:var(--axis)' }, svg);
+    } else {
+      const fill = s === 'active' ? 'var(--s1)' : 'var(--wasted)';
+      if (step.out === 3) {
+        const cols = s === 'active' ? ['var(--s1)', 'var(--s3)', 'var(--s3)'] : [fill, fill, fill];
+        ['q', 'k', 'v'].forEach((nm, k) => {
+          const yb = base - k * (U + 2), hh = U * ease;
+          if (hh <= 0) return;
+          const d = k === 2 ? barPath(x, yb, bw, hh) : `M${x},${yb}h${bw}v${-hh}h${-bw}Z`;
+          S('path', { d, style: `fill:${cols[k]}` }, svg);
+          if (slot >= 44 && ease > 0.9) T_(svg, x + bw + 4, yb - U / 2 + 4, nm, { 'font-size': 11, class: 'mut' });
+        });
+      } else {
+        S('path', { d: barPath(x, base, bw, H0 * ease), style: `fill:${fill}` }, svg);
+      }
+      if (ease > 0.9 && (slot >= 44 || i === T - 1)) {
+        const lab = step.out === 'V' ? 'V' : step.out === 1 ? 'C' : step.out + 'C';
+        T_(svg, cx(i), base - H0 - 8, lab, { 'text-anchor': 'middle', 'font-size': 11, class: 'mut' });
+      }
+      if (s === 'wasted' && i === 0 && ease > 0.9) {
+        T_(svg, X0 - 12, base - H0 / 2, '重算 →', { 'text-anchor': 'end', 'font-size': 11, class: 'mut' });
+      }
+    }
+    const isNew = (mode === 'nocache' || mode === 'cache') && i === T - 1;
+    T_(svg, cx(i), base + 18, isNew ? `t${i}·新` : `t${i}`, { 'text-anchor': 'middle', class: isNew ? 'ink' : 'mut' });
+    if (kvVisible(mode, i, T, si)) {
+      S('rect', { x: cx(i) - 10, y: base + 30, width: 9, height: 9, rx: 2, style: 'fill:var(--s3)' }, svg);
+      S('rect', { x: cx(i) + 1, y: base + 30, width: 9, height: 9, rx: 2, style: 'fill:var(--s3)' }, svg);
+    }
+  });
+  if (mode === 'cache' || mode === 'prefill') T_(svg, X0 - 12, base + 39, 'KV cache', { 'text-anchor': 'end', class: 'mut' });
+
+  // attention arcs: the newest query looks left at every key
+  if (step.id === 'attn') {
+    const q = T - 1, qy = base - U - 10;
+    for (let j = 0; j < T; j++) {
+      if (j === q) continue;
+      const x1 = cx(j), x2 = cx(q), lift = 30 + (x2 - x1) * 0.25;
+      const len = Math.abs(x2 - x1) * 1.4 + lift;
+      S('path', { d: `M${x1},${qy}Q${(x1 + x2) / 2},${qy - lift} ${x2},${qy}`,
+        style: `fill:none;stroke:var(--s2);stroke-width:1.5;opacity:0.8;stroke-dasharray:${len};stroke-dashoffset:${len * (1 - ease)}` }, svg);
+    }
+    T_(svg, cx(q), qy - 34 - (cx(q) - cx(0)) * 0.25 - 6, mode === 'cache' ? '新 token 的 q 看向所有历史 k,v' : '每个 query 都这样看向左边（这里只画最后一个）',
+      { 'text-anchor': 'end', class: 'ink', 'font-size': 12 });
+  }
+
+  // header counters
+  const nComp = states.filter(s => s === 'active' || s === 'wasted').length;
+  const nUse = states.filter(s => s === 'active').length;
+  T_(svg, X0, 24, `${STEPS[si].name}`, { class: 'ink', 'font-size': 15, 'font-weight': 600 });
+  T_(svg, X0, 44, `本步算了 ${nComp} 根竖条（×B），其中有用 ${nUse} 根` + (step.kind === 'pw' ? ' · position-wise：竖条之间没有连线' : ' · 跨 token：整个 Block 唯一的一处'),
+    { class: 'mut' });
+}
+
+function flowText() {
+  const { mode, T } = st, step = STEPS[st.step];
+  const t = mode === 'cache' ? '1' : 'T';
+  const N = step.id === 'head' ? (mode === 'train' ? 'B·T' : 'B') : (mode === 'cache' ? 'B' : 'B·T');
+  const shapes = {
+    embed: [`idx (B, ${t})`, `(B, ${t}, C)`],
+    ln1:   [`(B, ${t}, C)`, `(B, ${t}, C)`],
+    qkv:   [`(B, ${t}, C)`, `(B, ${t}, 3C) → q, k, v 各 (B, nh, ${t}, hs)`],
+    attn:  [`q (B, nh, ${t}, hs) · kᵀ (B, nh, hs, T)`, `att (B, nh, ${t}, T) → ·v → (B, ${t}, C)`],
+    proj:  [`(B, ${t}, C)`, `(B, ${t}, C)`],
+    fc:    [`(B, ${t}, C)`, `(B, ${t}, 4C)`],
+    cproj: [`(B, ${t}, 4C)`, `(B, ${t}, C)`],
+    head:  mode === 'train' ? ['(B, T, C)', '(B, T, V)'] :
+           mode === 'cache' ? ['(B, 1, C)', '(B, 1, V)'] : ['(B, T, C) → x[:, [-1], :] (B, 1, C)', '(B, 1, V)'],
+  }[step.id];
+  const sh = $('#flow-shape'); sh.replaceChildren();
+  const c1 = H('code', shapes[0]), c2 = H('code', shapes[1]);
+  sh.append(c1, H('div', '↓', 'k'), c2);
+  const badge = H('span', step.kind === 'pw' ? 'position-wise' : '跨 token', 'badge');
+  sh.prepend(H('div', null)); sh.firstChild.append(H('span', step.name), badge);
+
+  const fl = $('#flow-flops'); fl.replaceChildren();
+  let main, sub;
+  if (step.per) { main = `N × ${step.per}`; sub = `N = ${N}（T = ${T}）`; }
+  else if (step.id === 'attn') {
+    main = mode === 'cache' ? 'B × 4·T·C' : 'B × 4·T²·C';
+    sub = mode === 'cache' ? '1 个 query，T 个 key' : 'T 个 query × T 个 key（causal 约一半）';
+  } else if (step.id === 'embed') { main = '≈ 0（查表）'; sub = `N = ${N}`; }
+  else { main = 'N × ~8C（可忽略）'; sub = `N = ${N}`; }
+  fl.append(H('code', main), H('div', sub, 'k'));
+  if (mode === 'nocache' && step.id !== 'head') fl.append(H('div', `其中 B·(T−1) = B·${T - 1} 份是重算`, 'k'));
+  if (mode === 'train') fl.append(H('div', '训练还要 backward ≈ 2× forward', 'k'));
+  if (step.w) fl.append(H('div', `权重字节只算一次 → 算术强度 ≈ N`, 'k'));
+
+  const code = {
+    embed: ['x = wte(idx) + wpe(pos)', 'nanoGPT/model.py:159-161'],
+    ln1:   ['self.ln_1(x)', 'nanoGPT/model.py:106'],
+    qkv:   mode === 'cache' ? ['k_cache[:, :, start_pos] = k', 'Llama/model.py:164-171'] : ['q, k, v = self.c_attn(x).split(C, dim=2)', 'nanoGPT/model.py:51'],
+    attn:  mode === 'cache' ? ['k = k_cache[:, :, :start_pos+1]', 'Llama/model.py:170-179'] : ['scaled_dot_product_attention(q, k, v, is_causal=True)', 'nanoGPT/model.py:57'],
+    proj:  ['x = x + self.c_proj(y)', 'nanoGPT/model.py:73, 106'],
+    fc:    ['gelu(self.c_fc(ln_2(x)))', 'nanoGPT/model.py:87-88'],
+    cproj: ['x = x + self.c_proj(h)', 'nanoGPT/model.py:89, 107'],
+    head:  mode === 'train' ? ['logits = self.lm_head(x)', 'nanoGPT/model.py:167'] : ['logits = self.lm_head(x[:, [-1], :])', 'nanoGPT/model.py:171'],
+  }[step.id];
+  const cd = $('#flow-code'); cd.replaceChildren(H('code', code[0]), H('div', code[1], 'k'));
+  if (mode === 'cache' && st.step === 0) cd.append(H('div', 'decode 入口：self(idx_next, start_pos=…) · Llama/model.py:557', 'k'));
+
+  const notes = {
+    embed: { _: '每个 token 各自查表，再加上自己位置的向量。没有任何 token 之间的交互。',
+             cache: '输入只有新 token 这 1 个 id，位置从 start_pos 开始。这就是 Llama forward 里 start_pos 参数存在的原因：位置编码要知道“我是第几个”。' },
+    ln1:   { _: 'LayerNorm 只在 C 这一维上算均值方差，每根竖条一组 → position-wise。计算量 ~8C/token，和 matmul 的 C² 比可以忽略。' },
+    qkv:   { _: '同一个 W_qkv 乘每一根竖条。绿色的 k、v 就是之后 attention 要“跨竖条”读的东西。',
+             prefill: 'prefill 一次性算出 T 个 k、v 并写进 cache（下面那排绿色小方块）。',
+             cache: '只有新 token 算 q、k、v，算完的 k、v 写进 cache[start_pos]。旧 token 的 k、v 已经在 cache 里，不用重算。',
+             nocache: '灰色竖条：这些 token 的 k、v 上一步已经算过了，但 nanoGPT 没存，只好重算。' },
+    attn:  { _: '<b>整个 Block 里唯一让 token 之间交换信息的地方。</b> attention 输出的行数 = query 的个数，和 key 的个数无关。',
+             cache: '<b>这是关键：</b>query 只有 1 个，所以 attention 只输出 1 行 (B, 1, C)。它读了全部历史 k、v，但只“写出”一根竖条，后面的层自然只剩 1 根。',
+             nocache: 'T 个 query 都重新算了一遍，前 T−1 行的结果上一步就有过。',
+             train: '训练：T 个位置都要预测下一个 token，所以 T 行都有用。' },
+    proj:  { _: '把各个 head 拼回来，再乘一个 (C, C)。从这里起又回到 position-wise 的世界。' },
+    fc:    { _: '<b>MLP 是 position-wise：</b>MLP(x)[:, -1] == MLP(x[:, -1])。输入有几根竖条，就算几根。',
+             cache: '输入只有 1 根竖条（attention 只输出了 1 行），所以 MLP 的计算量直接是 B × 8C²。MLP 本身的代码完全没改。',
+             nocache: '为什么无 cache 时前面那些灰条也得算？因为下一层 attention 需要它们在下一层的 k、v，而那些 k、v 来自这里的输出。',
+             prefill: 'prefill 和训练 forward 完全一样：T 根竖条都算。这时 N = B·T 很大 → compute-bound。' },
+    cproj: { _: 'MLP 两个矩阵合计 16C²/token，约占 Block 权重 FLOPs（24C²）的 2/3。Block 重复 n_layer 次，然后到 ln_f。' },
+    head:  { _: '',
+             train: '训练：每个位置都预测下一个 token，T 个位置都参与 cross-entropy。',
+             prefill: '推理只要最后一个位置的 logits → x[:, [-1], :]，省掉 (T−1)·2CV。V ≈ 50K，这一步很大，值得省。',
+             nocache: '同 prefill：只取最后一个位置。但前面那么多层的重算已经白做了。',
+             cache: '输入本来就只有 1 根竖条，不需要切片。' },
+  }[step.id];
+  $('#flow-note').innerHTML = [notes._, notes[mode]].filter(Boolean).join('<br>');
+
+  document.querySelectorAll('#flow-steps .btn').forEach((b, i) => b.setAttribute('aria-pressed', i === st.step));
+  document.querySelectorAll('#flow-modes .btn').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === st.mode));
+}
+
+function animateFlow() {
+  st.t0 = performance.now();
+  flowText();
+  const tick = now => {
+    const p = location.hash.includes('static=1') ? 1 : (now - st.t0) / 700;
+    renderFlow(p);
+    if (p < 1) requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+function go(i) { st.step = (i + STEPS.length) % STEPS.length; animateFlow(); }
+function setPlaying(on) {
+  st.playing = on; clearInterval(st.timer);
+  $('#flow-play').textContent = on ? '❚❚ 暂停' : '▶ 播放';
+  if (on) st.timer = setInterval(() => go(st.step + 1), 2600);
+}
+
+for (const [k, v] of Object.entries(MODES)) {
+  const b = H('button', v, 'btn'); b.dataset.mode = k;
+  b.onclick = () => { st.mode = k; animateFlow(); };
+  $('#flow-modes').appendChild(b);
+}
+STEPS.forEach((s, i) => {
+  const b = H('button', null, 'btn');
+  const d = H('span', null, 'dot'); d.style.background = s.kind === 'pw' ? 'var(--s1)' : 'var(--s2)';
+  b.append(d, document.createTextNode(`${i + 1}. ${s.name}`));
+  b.onclick = () => { setPlaying(false); go(i); };
+  $('#flow-steps').appendChild(b);
+});
+$('#flow-T').oninput = e => { st.T = +e.target.value; $('#flow-T-v').textContent = st.T; animateFlow(); };
+$('#flow-prev').onclick = () => { setPlaying(false); go(st.step - 1); };
+$('#flow-next').onclick = () => { setPlaying(false); go(st.step + 1); };
+$('#flow-play').onclick = () => setPlaying(!st.playing);
+document.addEventListener('keydown', e => {
+  if ($('#tab-flow').classList.contains('hidden') || e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowRight') { setPlaying(false); go(st.step + 1); }
+  if (e.key === 'ArrowLeft') { setPlaying(false); go(st.step - 1); }
+});
+// deep link: #tab=flow|flops|roof&mode=train|prefill|nocache|cache&step=1..8
+{
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (MODES[h.get('mode')]) st.mode = h.get('mode');
+  if (+h.get('step')) st.step = Math.min(STEPS.length, +h.get('step')) - 1;
+  if (h.get('phase') === 'prefill') setTimeout(() => document.querySelector('[data-phase=prefill]').click());
+  if (h.get('tab')) setTimeout(() => document.querySelector(`[data-tab=${h.get('tab')}]`)?.click());
+}
+animateFlow();
+
+// =====================================================================
+// ② FLOPs breakdown
+// =====================================================================
+const MODELS = {
+  gpt2:   { label: 'GPT-2 small（C=768）', C: 768, mlp: 16 },
+  gpt2xl: { label: 'GPT-2 XL（C=1600）', C: 1600, mlp: 16 },
+  llama7: { label: 'Llama-2-7B（C=4096，SwiGLU）', C: 4096, mlp: 6 * 11008 / 4096 },
+};
+for (const id of ['#fl-model', '#rf-model'])
+  for (const [k, m] of Object.entries(MODELS)) { const o = H('option', m.label); o.value = k; $(id).appendChild(o); }
+
+function flParts(m, L) {
+  const C = m.C;
+  return [
+    { key: 'proj', name: 'attention 投影', f: '8C²', v: 8 * C * C, color: 'var(--s3)' },
+    { key: 'core', name: 'attention 核心', f: '4·L·C', v: 4 * L * C, color: 'var(--s2)' },
+    { key: 'mlp',  name: 'MLP', f: m.mlp === 16 ? '16C²' : '≈16.1C²', v: m.mlp * C * C, color: 'var(--s1)' },
+  ];
+}
+function renderFlops() {
+  const m = MODELS[$('#fl-model').value], L = Math.round(2 ** +$('#fl-L').value);
+  $('#fl-L-v').textContent = compact(L);
+  const parts = flParts(m, L), tot = parts.reduce((a, p) => a + p.v, 0);
+
+  const svg = $('#fl-bar'); svg.replaceChildren();
+  const x0 = 10, W = 880, y = 40, h = 24, gap = 2;
+  let x = x0;
+  parts.forEach((p, i) => {
+    const w = (p.v / tot) * (W - gap * (parts.length - 1));
+    const r = 4, l = i === 0, rr = i === parts.length - 1;
+    const d = `M${x + (l ? r : 0)},${y}H${x + w - (rr ? r : 0)}${rr ? `Q${x + w},${y} ${x + w},${y + r}V${y + h - r}Q${x + w},${y + h} ${x + w - r},${y + h}` : `V${y + h}`}H${x + (l ? r : 0)}${l ? `Q${x},${y + h} ${x},${y + h - r}V${y + r}Q${x},${y} ${x + r},${y}` : `V${y}`}Z`;
+    const seg = S('path', { d, style: `fill:${p.color}` }, svg);
+    const pct = (p.v / tot * 100).toFixed(1) + '%';
+    seg.addEventListener('pointermove', ev => showTip(ev, p.name, [{ value: pct, label: `${p.f} = ${compact(p.v)} FLOPs`, color: p.color }]));
+    seg.addEventListener('pointerleave', hideTip);
+    if (w > 90) T_(svg, x, y - 8, `${p.name} ${pct}`, { class: 'ink' });
+    x += w + gap;
+  });
+  T_(svg, x0, y + h + 20, `合计 ${compact(tot)} FLOPs / token / 层（${m.label}，L = ${compact(L)}）`, { class: 'mut' });
+
+  const tb = $('#fl-table'); tb.replaceChildren();
+  const hr = H('tr'); ['部分', '公式', 'FLOPs', '占比'].forEach((t, i) => { const th = H('th', t); if (i > 1) th.className = 'num'; hr.appendChild(th); });
+  tb.appendChild(hr);
+  for (const p of parts) {
+    const tr = H('tr');
+    tr.append(H('td', p.name), H('td', null), H('td', compact(p.v), 'num'), H('td', (p.v / tot * 100).toFixed(1) + '%', 'num'));
+    tr.children[1].appendChild(H('code', p.f));
+    tb.appendChild(tr);
+  }
+  const Lx = (8 + m.mlp) * m.C / 4;
+  $('#fl-cross').textContent = `当 4·L·C = 24C²，即 L = 6C ≈ ${compact(Lx)} 时，attention 核心追平所有 matmul。短上下文时 FLOPs 几乎全在 position-wise 的 matmul 里（其中 MLP 约占 2/3）。`;
+
+  // share-vs-L line chart
+  const sv = $('#fl-share'); sv.replaceChildren();
+  const ml = 44, mr = 16, mt = 14, mb = 36, Wc = 480, Hc = 260;
+  const xs = logScale(128, 131072, ml, Wc - mr), ys = v => mt + (1 - v) * (Hc - mt - mb);
+  const share = L_ => { const ps = flParts(m, L_); return ps[1].v / ps.reduce((a, p) => a + p.v, 0); };
+  [0, 0.25, 0.5, 0.75, 1].forEach(v => {
+    S('line', { x1: ml, x2: Wc - mr, y1: ys(v), y2: ys(v), style: 'stroke:var(--grid)' }, sv);
+    T_(sv, ml - 6, ys(v) + 4, (v * 100) + '%', { 'text-anchor': 'end', class: 'mut', 'font-size': 11 });
+  });
+  [128, 1024, 8192, 65536].forEach(v => T_(sv, xs(v), Hc - mb + 18, compact(v), { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 }));
+  T_(sv, (ml + Wc - mr) / 2, Hc - 4, '上下文长度 L', { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 });
+  let d = '';
+  for (let i = 0; i <= 120; i++) { const L_ = 128 * (1024 ** (i / 120)); d += (i ? 'L' : 'M') + xs(L_).toFixed(1) + ',' + ys(share(L_)).toFixed(1); }
+  S('path', { d: d + `L${xs(131072)},${ys(0)}L${xs(128)},${ys(0)}Z`, style: 'fill:var(--s2);opacity:0.10' }, sv);
+  S('path', { d, style: 'fill:none;stroke:var(--s2);stroke-width:2;stroke-linejoin:round;stroke-linecap:round' }, sv);
+  if (Lx >= 128 && Lx <= 131072) {
+    S('line', { x1: xs(Lx), x2: xs(Lx), y1: mt, y2: Hc - mb, style: 'stroke:var(--axis)' }, sv);
+    T_(sv, xs(Lx) + 4, mt + 10, `L = 6C`, { class: 'mut', 'font-size': 11 });
+  }
+  S('circle', { cx: xs(L), cy: ys(share(L)), r: 5, style: 'fill:var(--s2);stroke:var(--surface-1);stroke-width:2' }, sv);
+  T_(sv, xs(L) + (xs(L) > 380 ? -10 : 10), ys(share(L)) - 10, (share(L) * 100).toFixed(0) + '%', { class: 'ink', 'text-anchor': xs(L) > 380 ? 'end' : 'start' });
+  const cross = S('line', { y1: mt, y2: Hc - mb, style: 'stroke:var(--muted);display:none' }, sv);
+  const hit = S('rect', { x: ml, y: mt, width: Wc - mr - ml, height: Hc - mt - mb, style: 'fill:transparent' }, sv);
+  hit.addEventListener('pointermove', ev => {
+    const pt = svgPoint(sv, ev), L_ = invLog(128, 131072, ml, Wc - mr)(pt.x);
+    cross.setAttribute('x1', pt.x); cross.setAttribute('x2', pt.x); cross.style.display = '';
+    showTip(ev, `L = ${compact(L_)}`, [{ value: (share(L_) * 100).toFixed(1) + '%', label: 'attention 核心占比', color: 'var(--s2)' }]);
+  });
+  hit.addEventListener('pointerleave', () => { cross.style.display = 'none'; hideTip(); });
+}
+$('#fl-model').onchange = renderFlops;
+$('#fl-L').oninput = renderFlops;
+renderFlops();
+
+// =====================================================================
+// ③ roofline
+// =====================================================================
+const GPUS = {
+  a100: { label: 'A100 SXM（bf16 312 TFLOPs，2.0 TB/s）', P: 312e12, BW: 2.039e12 },
+  h100: { label: 'H100 SXM（bf16 989 TFLOPs，3.35 TB/s）', P: 989e12, BW: 3.35e12 },
+};
+for (const [k, g] of Object.entries(GPUS)) { const o = H('option', g.label); o.value = k; $('#rf-gpu').appendChild(o); }
+const rf = { phase: 'decode' };
+for (const [k, v] of [['decode', 'Decode（每个 request 1 个 token）'], ['prefill', 'Prefill（每个 request T 个 token）']]) {
+  const b = H('button', v, 'btn'); b.dataset.phase = k;
+  b.onclick = () => {
+    rf.phase = k;
+    $('#rf-B').max = k === 'decode' ? 10 : 6;
+    $('#rf-T').value = k === 'decode' ? 10 : 9;
+    renderRoof();
+  };
+  $('#rf-phase').appendChild(b);
+}
+
+// one MLP layer (both matmuls), bf16: weights k·C² params read once, activations ~ 10·N·C elements
+function mlpCost(m, N) {
+  const F = 2 * (m.mlp / 2) * N * m.C * m.C;            // 2 FLOPs per MAC, (k/2)·C² MACs per token
+  const B = 2 * (m.mlp / 2) * m.C * m.C + 2 * 10 * N * m.C;
+  return { F, B, AI: F / B };
+}
+function renderRoof() {
+  const g = GPUS[$('#rf-gpu').value], m = MODELS[$('#rf-model').value];
+  const Bsz = 2 ** +$('#rf-B').value, TL = 2 ** +$('#rf-T').value;
+  const N = rf.phase === 'decode' ? Bsz : Bsz * TL;
+  document.querySelectorAll('#rf-phase .btn').forEach(b => b.setAttribute('aria-pressed', b.dataset.phase === rf.phase));
+  $('#rf-B-v').textContent = Bsz;
+  $('#rf-T-k').textContent = rf.phase === 'decode' ? '上下文 L' : 'prompt 长度 T';
+  $('#rf-T-v').textContent = compact(TL);
+  $('#rf-N').textContent = rf.phase === 'decode' ? `→ N = B = ${compact(N)}` : `→ N = B·T = ${compact(N)}`;
+
+  const ridge = g.P / g.BW;
+  const mlp = mlpCost(m, N);
+  // attention core: decode reads each request's own K,V (no reuse) → AI ≈ 1; prefill (flash, causal) ≈ T/4
+  const attAI = rf.phase === 'decode' ? 1 : TL / 4;
+  const perf = ai => Math.min(g.P, g.BW * ai);
+  const util = perf(mlp.AI) / g.P;
+  const tStep = Math.max(mlp.F / g.P, mlp.B / g.BW);
+
+  $('#rf-ai').textContent = `${compact(mlp.AI)} FLOPs/byte`;
+  $('#rf-ai2').textContent = `ridge = 峰值 / 带宽 ≈ ${compact(ridge)}，${mlp.AI < ridge ? '在 ridge 左边 → memory-bound' : '在 ridge 右边 → compute-bound'}`;
+  $('#rf-util').textContent = `${(util * 100).toFixed(util < 0.1 ? 1 : 0)}%`;
+  $('#rf-util2').textContent = `一层 MLP 每步 ≈ ${compact(tStep * 1e6)} µs，其中读权重 ${compact(2 * (m.mlp / 2) * m.C * m.C)} bytes`;
+  $('#rf-att').textContent = `${compact(attAI)} FLOPs/byte`;
+  $('#rf-att2').textContent = rf.phase === 'decode' ? '≈ 1，拖动 B 也不变：每个 request 读自己的 KV cache' : '≈ T/4（FlashAttention，causal），随 T 增长';
+
+  const note = rf.phase === 'decode'
+    ? (Bsz < 16
+      ? `B = ${Bsz}：每从 HBM 读 1 byte 权重只做 ~${compact(mlp.AI)} 次运算，GPU 大部分时间在等数据。把 B 往右拖：右图里“每一步的时间”几乎不动，“每 token 时间”直线下降 → 这就是 continuous batching 白赚的吞吐。`
+      : `B = ${Bsz}：MLP 的点往右上走了。注意橙色的 attention 点一直钉在 AI ≈ 1：batching 救得了 MLP，救不了 decode attention，所以长上下文 decode 的瓶颈会转到读 KV cache（→ GQA、paged attention、KV 量化）。`)
+    : `prefill：N = B·T = ${compact(N)}，同一份权重被 ${compact(N)} 个 token 复用，MLP 已经 ${mlp.AI >= ridge ? '越过 ridge，进入 compute-bound' : '接近 ridge'}。prefill 和训练 forward 的计算一模一样，所以性能特征也一样。`;
+  $('#rf-note').textContent = note + '（理想 roofline：真实 kernel 达不到峰值，C 小的模型尤其如此。）';
+
+  // ---- roofline chart ----
+  const sv = $('#rf-svg'); sv.replaceChildren();
+  const ml = 52, mr = 16, mt = 16, mb = 40, Wc = 480, Hc = 320;
+  const xd = [0.25, 32768], yd = [0.1e12, 2e15];
+  const xs = logScale(xd[0], xd[1], ml, Wc - mr), ys = v => logScale(yd[0], yd[1], Hc - mb, mt)(v);
+  [1, 10, 100, 1000, 10000].forEach(v => {
+    S('line', { x1: xs(v), x2: xs(v), y1: mt, y2: Hc - mb, style: 'stroke:var(--grid)' }, sv);
+    T_(sv, xs(v), Hc - mb + 16, compact(v), { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 });
+  });
+  [1e12, 1e13, 1e14, 1e15].forEach(v => {
+    S('line', { x1: ml, x2: Wc - mr, y1: ys(v), y2: ys(v), style: 'stroke:var(--grid)' }, sv);
+    T_(sv, ml - 6, ys(v) + 4, compact(v / 1e12), { 'text-anchor': 'end', class: 'mut', 'font-size': 11 });
+  });
+  T_(sv, (ml + Wc - mr) / 2, Hc - 6, '算术强度（FLOPs / byte）', { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 });
+  T_(sv, 12, mt + 4, 'TFLOPs', { class: 'mut', 'font-size': 11 });
+  S('line', { x1: ml, x2: Wc - mr, y1: Hc - mb, y2: Hc - mb, style: 'stroke:var(--axis)' }, sv);
+  let d = '';
+  for (let i = 0; i <= 100; i++) { const a = xd[0] * (xd[1] / xd[0]) ** (i / 100); d += (i ? 'L' : 'M') + xs(a).toFixed(1) + ',' + ys(perf(a)).toFixed(1); }
+  S('path', { d, style: 'fill:none;stroke:var(--text-secondary);stroke-width:2;stroke-linejoin:round' }, sv);
+  S('line', { x1: xs(ridge), x2: xs(ridge), y1: ys(g.P), y2: Hc - mb, style: 'stroke:var(--axis)' }, sv);
+  T_(sv, xs(ridge) + 4, Hc - mb - 8, `ridge ≈ ${compact(ridge)}`, { class: 'mut', 'font-size': 11 });
+  T_(sv, xs(30), ys(perf(30)) + 28, 'memory-bound', { class: 'mut', 'font-size': 11 });
+  T_(sv, Wc - mr, ys(g.P) + 18, 'compute-bound', { class: 'mut', 'font-size': 11, 'text-anchor': 'end' });
+  const pts = [
+    { ai: attAI, color: 'var(--s2)', name: 'attention 核心' },
+    { ai: mlp.AI, color: 'var(--s1)', name: 'MLP matmul' },
+  ];
+  pts.forEach((p, k) => {
+    const x = xs(p.ai), y = ys(perf(p.ai));
+    S('circle', { cx: x, cy: y, r: 6, style: `fill:${p.color};stroke:var(--surface-1);stroke-width:2` }, sv);
+    if (k) T_(sv, x - 10, y - 10, p.name, { class: 'ink', 'font-size': 12, 'text-anchor': 'end' });
+    else T_(sv, x + 10, y + 18, p.name, { class: 'ink', 'font-size': 12 });
+    const hit = S('circle', { cx: x, cy: y, r: 14, style: 'fill:transparent' }, sv);
+    hit.addEventListener('pointermove', ev => showTip(ev, p.name, [
+      { value: `${compact(p.ai)} FLOPs/B`, label: '算术强度', color: p.color },
+      { value: `${compact(perf(p.ai) / 1e12)} TFLOPs`, label: `可达（峰值 ${compact(g.P / 1e12)}）` },
+    ]));
+    hit.addEventListener('pointerleave', hideTip);
+  });
+
+  // ---- latency chart ----
+  const lv = $('#lat-svg'); lv.replaceChildren();
+  const nd = [1, 16384];
+  const tS = n => { const c = mlpCost(m, n); return Math.max(c.F / g.P, c.B / g.BW) * 1e6; };
+  const tT = n => tS(n) / n;
+  const lo = 10 ** Math.floor(Math.log10(tT(nd[1]))), hi = 10 ** Math.ceil(Math.log10(tS(nd[1])));
+  const lx = logScale(nd[0], nd[1], ml, Wc - mr), ly = logScale(lo, hi, Hc - mb, mt);
+  [1, 10, 100, 1000, 10000].forEach(v => {
+    S('line', { x1: lx(v), x2: lx(v), y1: mt, y2: Hc - mb, style: 'stroke:var(--grid)' }, lv);
+    T_(lv, lx(v), Hc - mb + 16, compact(v), { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 });
+  });
+  for (let v = lo; v <= hi * 1.01; v *= 10) {
+    S('line', { x1: ml, x2: Wc - mr, y1: ly(v), y2: ly(v), style: 'stroke:var(--grid)' }, lv);
+    T_(lv, ml - 6, ly(v) + 4, compact(v), { 'text-anchor': 'end', class: 'mut', 'font-size': 11 });
+  }
+  T_(lv, (ml + Wc - mr) / 2, Hc - 6, 'N（一起读同一份权重的 token 数）', { 'text-anchor': 'middle', class: 'mut', 'font-size': 11 });
+  T_(lv, 12, mt + 4, 'µs', { class: 'mut', 'font-size': 11 });
+  S('line', { x1: ml, x2: Wc - mr, y1: Hc - mb, y2: Hc - mb, style: 'stroke:var(--axis)' }, lv);
+  // knee: compute time = memory time
+  const Cm = m.C, wB = 2 * (m.mlp / 2) * Cm * Cm, fN = 2 * (m.mlp / 2) * Cm * Cm, aN = 20 * Cm;
+  const den = fN / g.P - aN / g.BW, knee = den > 0 ? (wB / g.BW) / den : Infinity;
+  if (knee < nd[1]) {
+    S('line', { x1: lx(knee), x2: lx(knee), y1: mt, y2: Hc - mb, style: 'stroke:var(--axis)' }, lv);
+    T_(lv, lx(knee) + 4, mt + 10, `N* ≈ ${compact(knee)}`, { class: 'mut', 'font-size': 11 });
+  }
+  const series = [
+    { f: tS, color: 'var(--s1)', name: '每一步' },
+    { f: tT, color: 'var(--s3)', name: '每 token' },
+  ];
+  for (const s of series) {
+    let p = '';
+    for (let i = 0; i <= 120; i++) { const n = nd[0] * (nd[1] / nd[0]) ** (i / 120); p += (i ? 'L' : 'M') + lx(n).toFixed(1) + ',' + ly(s.f(n)).toFixed(1); }
+    S('path', { d: p, style: `fill:none;stroke:${s.color};stroke-width:2;stroke-linejoin:round;stroke-linecap:round` }, lv);
+    T_(lv, Wc - mr - 2, ly(s.f(nd[1])) + (s.name === '每一步' ? -8 : 16), s.name, { 'text-anchor': 'end', class: 'ink', 'font-size': 12 });
+  }
+  if (N <= nd[1]) for (const s of series)
+    S('circle', { cx: lx(N), cy: ly(s.f(N)), r: 5, style: `fill:${s.color};stroke:var(--surface-1);stroke-width:2` }, lv);
+  const cross = S('line', { y1: mt, y2: Hc - mb, style: 'stroke:var(--muted);display:none' }, lv);
+  const hit = S('rect', { x: ml, y: mt, width: Wc - mr - ml, height: Hc - mt - mb, style: 'fill:transparent' }, lv);
+  hit.addEventListener('pointermove', ev => {
+    const pt = svgPoint(lv, ev), n = Math.max(1, Math.round(invLog(nd[0], nd[1], ml, Wc - mr)(pt.x)));
+    cross.setAttribute('x1', lx(n)); cross.setAttribute('x2', lx(n)); cross.style.display = '';
+    showTip(ev, `N = ${compact(n)}`, series.map(s => ({ value: compact(s.f(n)) + ' µs', label: s.name, color: s.color })));
+  });
+  hit.addEventListener('pointerleave', () => { cross.style.display = 'none'; hideTip(); });
+}
+['#rf-gpu', '#rf-model'].forEach(id => $(id).onchange = renderRoof);
+['#rf-B', '#rf-T'].forEach(id => $(id).oninput = renderRoof);
+renderRoof();
+</script>
+</body>
+</html>

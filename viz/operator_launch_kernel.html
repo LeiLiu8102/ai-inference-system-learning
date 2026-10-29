@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Operator · Launch · Kernel</title>
+<style>
+  .viz-root {
+    color-scheme: light;
+    --surface-1:      #fcfcfb;
+    --page-plane:     #f9f9f7;
+    --text-primary:   #0b0b0b;
+    --text-secondary: #52514e;
+    --muted:          #898781;
+    --gridline:       #e1e0d9;
+    --baseline:       #c3c2b7;
+    --border:         rgba(11,11,11,0.10);
+    --cpu:            #2a78d6;
+    --cpu-wash:       rgba(42,120,214,0.10);
+    --gpu:            #eb6834;
+    --gpu-wash:       rgba(235,104,52,0.10);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-1:      #1a1a19;
+      --page-plane:     #0d0d0d;
+      --text-primary:   #f0efec;
+      --text-secondary: #c3c2b7;
+      --muted:          #898781;
+      --gridline:       #2c2c2a;
+      --baseline:       #383835;
+      --border:         rgba(255,255,255,0.10);
+      --cpu:            #3987e5;
+      --cpu-wash:       rgba(57,135,229,0.14);
+      --gpu:            #d95926;
+      --gpu-wash:       rgba(217,89,38,0.14);
+    }
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page-plane);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--text-primary);
+  }
+  .viz-root {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 40px 32px 64px;
+  }
+  h1 {
+    font-size: 22px;
+    font-weight: 600;
+    margin: 0 0 6px;
+  }
+  .subtitle {
+    color: var(--text-secondary);
+    font-size: 14px;
+    margin: 0 0 32px;
+    line-height: 1.6;
+  }
+  .subtitle code {
+    background: var(--gridline);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 13px;
+  }
+
+  /* legend */
+  .legend {
+    display: flex;
+    gap: 24px;
+    margin-bottom: 28px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .legend .item { display: flex; align-items: center; gap: 7px; }
+  .legend .swatch { width: 11px; height: 11px; border-radius: 3px; }
+  .legend .cpu { background: var(--cpu); }
+  .legend .gpu { background: var(--gpu); }
+
+  /* concept cards */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-bottom: 44px;
+  }
+  .card {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 16px 18px;
+    position: relative;
+    overflow: hidden;
+  }
+  .card::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 3px;
+  }
+  .card.op::before, .card.launch::before { background: var(--cpu); }
+  .card.kernel::before { background: var(--gpu); }
+  .card .who {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    margin-top: 6px;
+  }
+  .card.op .who, .card.launch .who { color: var(--cpu); }
+  .card.kernel .who { color: var(--gpu); }
+  .card h3 {
+    font-size: 15px;
+    margin: 6px 0 8px;
+  }
+  .card p {
+    font-size: 13px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+    margin: 0 0 10px;
+  }
+  .card .example {
+    font-size: 12px;
+    color: var(--muted);
+    border-top: 1px solid var(--gridline);
+    padding-top: 8px;
+  }
+  .card .example code {
+    color: var(--text-primary);
+    background: var(--gridline);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+
+  section.block { margin-bottom: 48px; }
+  .block h2 {
+    font-size: 16px;
+    margin: 0 0 4px;
+  }
+  .block .note {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin: 0 0 20px;
+    line-height: 1.6;
+  }
+
+  /* timeline: zoomed-in single call */
+  .timeline {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 20px 16px;
+  }
+  .lane-row { display: flex; align-items: center; margin-bottom: 18px; }
+  .lane-row:last-child { margin-bottom: 0; }
+  .lane-label {
+    width: 74px;
+    flex-shrink: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .lane-track {
+    position: relative;
+    flex: 1;
+    height: 40px;
+    border-bottom: 1px solid var(--gridline);
+  }
+  .bar {
+    position: absolute;
+    top: 8px;
+    height: 24px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    padding-left: 8px;
+    font-size: 11px;
+    color: white;
+    white-space: nowrap;
+    overflow: hidden;
+    cursor: default;
+  }
+  .bar.cpu { background: var(--cpu); }
+  .bar.gpu { background: var(--gpu); }
+  .bar .tip-label {
+    position: absolute;
+    left: calc(100% + 8px);
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .bar.tiny { opacity: 0.95; }
+  .callout-line {
+    position: absolute;
+    border-left: 1px dashed var(--muted);
+    top: -14px;
+  }
+  .zoom-note {
+    position: absolute;
+    top: -34px;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  /* detail inset */
+  .inset {
+    margin-top: 28px;
+    padding-top: 18px;
+    border-top: 1px dashed var(--gridline);
+  }
+  .inset .inset-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+
+  /* schematic: many calls over time */
+  .schematic {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 20px 16px;
+  }
+  .sched-row { display: flex; align-items: center; margin-bottom: 14px; }
+  .sched-label {
+    width: 74px;
+    flex-shrink: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .sched-track {
+    position: relative;
+    flex: 1;
+    height: 30px;
+    background: var(--gridline);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .tick {
+    position: absolute;
+    top: 3px;
+    height: 24px;
+    border-radius: 3px;
+  }
+  .tick.cpu { background: var(--cpu); }
+  .tick.gpu { background: var(--gpu); }
+  .tick.gap {
+    background: transparent;
+    border-top: 1px dashed var(--muted);
+    border-bottom: 1px dashed var(--muted);
+    top: 14px;
+    height: 1px;
+  }
+  .gap-flag {
+    position: absolute;
+    top: -18px;
+    font-size: 10px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .callout {
+    margin-top: 14px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    background: var(--gpu-wash);
+    border-left: 3px solid var(--gpu);
+    padding: 8px 12px;
+    border-radius: 0 6px 6px 0;
+    line-height: 1.6;
+  }
+
+  /* measured numbers table */
+  table.measured {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    margin-top: 6px;
+  }
+  table.measured th, table.measured td {
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--gridline);
+  }
+  table.measured th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  table.measured td.num {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+  table.measured td .dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 2px;
+    margin-right: 6px;
+  }
+  td .dot.cpu { background: var(--cpu); }
+  td .dot.gpu { background: var(--gpu); }
+
+  footer {
+    margin-top: 36px;
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<div class="viz-root">
+
+  <h1>Operator · Launch · Kernel</h1>
+  <p class="subtitle">
+    三个词描述的是同一次矩阵乘法在不同层面上的样子：<code>aten::mm</code> 是 PyTorch 的算子名字，
+    <code>cudaLaunchKernel</code> 是 CPU 把工作交给 GPU 的那个动作，<code>gemv2T_kernel_val</code> 是 GPU 上真正执行的代码。
+    下面的时间线按这个顺序把三者串起来，数字来自 <code>bench_decode.py</code> 在 NVIDIA A10G 上跑出的真实 profiler 结果。
+  </p>
+
+  <div class="legend">
+    <div class="item"><span class="swatch cpu"></span>CPU 侧工作（调度 / 发射）</div>
+    <div class="item"><span class="swatch gpu"></span>GPU 侧工作（kernel 执行）</div>
+  </div>
+
+  <div class="cards">
+    <div class="card op">
+      <div class="who">CPU</div>
+      <h3>Operator 算子</h3>
+      <p>PyTorch 里一个有名字的数学操作。决定用哪个后端实现、检查形状/dtype，然后发起执行——这是一段跑在 CPU 上的 C++ 代码。</p>
+      <div class="example">例： <code>aten::mm</code>（矩阵乘法）</div>
+    </div>
+    <div class="card launch">
+      <div class="who">CPU</div>
+      <h3>Launch 发射</h3>
+      <p>算子内部，把"去 GPU 上执行"这个请求塞进 GPU 的任务队列（stream）。发射完立刻返回，<b>不等 GPU 跑完</b>——这是异步的。</p>
+      <div class="example">例： <code>cudaLaunchKernel</code></div>
+    </div>
+    <div class="card kernel">
+      <div class="who">GPU</div>
+      <h3>Kernel 内核</h3>
+      <p>真正在 GPU 成千上万个线程上并行执行的代码。同一个算子，根据形状/库实现的不同，可能对应不同的 kernel。</p>
+      <div class="example">例： <code>gemv2T_kernel_val&lt;...&gt;</code></div>
+    </div>
+  </div>
+
+  <section class="block">
+    <h2>放大看一次调用</h2>
+    <p class="note">
+      横轴是时间。CPU 这行先做"算子调度"，调度过程中触发一次"发射"，发射后 CPU 立刻去做下一件事；
+      GPU 这行在发射之后才真正开始执行，而且执行时间（160.5us）比发射这个动作本身（15.3us）长得多——
+      <b>发射只是喊一声，不是等它做完。</b>
+    </p>
+    <div class="timeline">
+      <div class="lane-row">
+        <div class="lane-label">CPU</div>
+        <div class="lane-track">
+          <div class="bar cpu" style="left:0; width:300px;">
+            aten::mm 调度（~86us 含下面的发射）
+          </div>
+          <div class="bar cpu tiny" style="left:230px; width:52px; background:var(--text-primary); opacity:0.85;" title="cudaLaunchKernel：把执行请求交给 GPU 队列">
+            发射
+          </div>
+        </div>
+      </div>
+      <div class="lane-row">
+        <div class="lane-label">GPU</div>
+        <div class="lane-track">
+          <div class="bar gpu" style="left:300px; width:460px;">
+            gemv2T_kernel_val&lt;...&gt; 执行中
+            <span class="tip-label">160.5us</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="inset">
+        <div class="inset-label">"发射"这个动作本身放大看（它只是一个很短的 API 调用，不是 GPU 在工作）</div>
+        <div class="lane-row" style="margin-bottom:0;">
+          <div class="lane-label">CPU</div>
+          <div class="lane-track" style="height:30px;">
+            <div class="bar cpu" style="left:0; top:3px; height:24px; width:420px;">
+              cudaLaunchKernel：平均每次 15.3us，全程一次调用触发 21540 次
+              <span class="tip-label">15.3us / 次</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block">
+    <h2>放大到很多次调用：为什么 batch=1 的 decode 是 "launch-bound"</h2>
+    <p class="note">
+      示意图（为了看清楚模式，没有严格按比例）——CPU 几乎不停歇地连续发射下一个、再下一个 kernel；
+      GPU 这边因为每个 kernel 本身很小（小 batch，没多少矩阵运算），经常<b>提前做完、空等下一个发射</b>。
+      瓶颈不在 GPU 算得慢，而在 CPU "喊话"的频率跟不上，或者说 GPU 根本不缺时间、缺的是活干。
+    </p>
+    <div class="schematic">
+      <div class="sched-row">
+        <div class="sched-label">CPU</div>
+        <div class="sched-track">
+          <div class="tick cpu" style="left:2%; width:9%;"></div>
+          <div class="tick cpu" style="left:13%; width:9%;"></div>
+          <div class="tick cpu" style="left:24%; width:9%;"></div>
+          <div class="tick cpu" style="left:35%; width:9%;"></div>
+          <div class="tick cpu" style="left:46%; width:9%;"></div>
+          <div class="tick cpu" style="left:57%; width:9%;"></div>
+          <div class="tick cpu" style="left:68%; width:9%;"></div>
+          <div class="tick cpu" style="left:79%; width:9%;"></div>
+          <div class="tick cpu" style="left:90%; width:9%;"></div>
+        </div>
+      </div>
+      <div class="sched-row">
+        <div class="sched-label">GPU</div>
+        <div class="sched-track">
+          <div class="tick gpu" style="left:6%; width:5%;"></div>
+          <div class="tick gpu" style="left:17%; width:5%;"></div>
+          <div class="tick gpu" style="left:28%; width:5%;"></div>
+          <div class="tick gpu" style="left:39%; width:5%;"></div>
+          <div class="tick gpu" style="left:50%; width:5%;"></div>
+          <div class="tick gpu" style="left:61%; width:5%;"></div>
+          <div class="tick gpu" style="left:72%; width:5%;"></div>
+          <div class="tick gpu" style="left:83%; width:5%;"></div>
+          <div class="tick gpu" style="left:94%; width:5%;"></div>
+        </div>
+      </div>
+      <div class="callout">
+        每个 GPU 色块比它上面对应的 CPU 色块窄——kernel 本身跑得很快就结束了，中间大段空白就是 GPU 在等下一次发射。
+        如果 batch size 变大，GPU 这些色块会变宽（同一次 kernel 要处理更多行），但 CPU 发射的频率、每次发射的固定成本不变——
+        这就是"调大 batch 能摊薄 launch overhead"的几何直观。
+      </div>
+    </div>
+  </section>
+
+  <section class="block">
+    <h2>这几个数字从哪来</h2>
+    <p class="note">取自 <code>torch.profiler</code>，<code>activities=[CPU, CUDA]</code>，A10G，<code>use_cache=True</code>，batch_size=1。</p>
+    <table class="measured">
+      <thead>
+        <tr><th>名字</th><th>层面</th><th>调用次数</th><th>平均耗时 / 次</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="dot cpu"></span>aten::mm（算子）</td>
+          <td class="num">CPU</td>
+          <td class="num">1984</td>
+          <td class="num">85.954us（含子调用）</td>
+        </tr>
+        <tr>
+          <td><span class="dot cpu"></span>cudaLaunchKernel（发射）</td>
+          <td class="num">CPU</td>
+          <td class="num">21540</td>
+          <td class="num">15.304us</td>
+        </tr>
+        <tr>
+          <td><span class="dot gpu"></span>gemv2T_kernel_val（kernel）</td>
+          <td class="num">GPU</td>
+          <td class="num">64</td>
+          <td class="num">160.505us</td>
+        </tr>
+        <tr>
+          <td><span class="dot gpu"></span>aten::mm 归因的 GPU 时间</td>
+          <td class="num">GPU</td>
+          <td class="num">1984</td>
+          <td class="num">11.743us</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer>
+    来源：Llama/bench_decode.py 的 torch.profiler 输出 · n_layer=6, n_embd=384, prompt_len=8, new_tokens=64 · 2026-10-21
+  </footer>
+
+</div>
+</body>
+</html>
