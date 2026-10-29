@@ -527,12 +527,16 @@ class GPT(nn.Module):
                 logits, _ = self(idx_cond) # [B, T, vocab_size]
                 # Inference, only needs the last token
                 logits = logits[:, -1, :] / temperature # [B, vocab_size]
-                if top_k is not None:
-                    # highest logits in each request
-                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
-                    logits[logits < v[:, [-1]]] = -float("inf")
-                probs = F.softmax(logits, dim=-1)
-                idx_next = torch.multinomial(probs, num_samples=1)
+                if top_k == 1:
+                    # greedy: skip topk + softmax + multinomial entirely
+                    idx_next = torch.argmax(logits, dim=-1, keepdim=True)
+                else:
+                    if top_k is not None:
+                        # highest logits in each request
+                        v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
+                        logits[logits < v[:, [-1]]] = -float("inf")
+                    probs = F.softmax(logits, dim=-1)
+                    idx_next = torch.multinomial(probs, num_samples=1)
                 idx = torch.cat((idx, idx_next), dim=1)
             return idx
 
@@ -546,12 +550,16 @@ class GPT(nn.Module):
             logits, _ = self(idx, start_pos=0) # prefill: fills cache positions 0..T0-1
             for i in range(max_new_tokens):
                 logits = logits[:, -1, :] / temperature # [B, vocab_size]
-                if top_k is not None:
-                    # highest logits in each request
-                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
-                    logits[logits < v[:, [-1]]] = -float("inf")
-                probs = F.softmax(logits, dim=-1)
-                idx_next = torch.multinomial(probs, num_samples=1)
+                if top_k == 1:
+                    # greedy: skip topk + softmax + multinomial entirely
+                    idx_next = torch.argmax(logits, dim=-1, keepdim=True)
+                else:
+                    if top_k is not None:
+                        # highest logits in each request
+                        v, _ = torch.topk(logits, min(top_k, logits.size(-1)), dim=-1)
+                        logits[logits < v[:, [-1]]] = -float("inf")
+                    probs = F.softmax(logits, dim=-1)
+                    idx_next = torch.multinomial(probs, num_samples=1)
                 idx = torch.cat((idx, idx_next), dim=1)
                 if i + 1 < max_new_tokens:
                     # decode: only the new token, sitting at the end of the sequence
