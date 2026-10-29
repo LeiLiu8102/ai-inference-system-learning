@@ -1,0 +1,13 @@
+Metric,avg,min,max,p99,p95,p90,p75,p50,p25,p10,p5,p1
+Time To First Token (ms),21.32,19.85,23.33,23.27,23.05,22.78,21.97,21.07,20.39,20.07,19.96,19.87
+Time To Second Token (ms),2.44,1.96,2.80,2.80,2.79,2.79,2.76,2.39,2.29,2.09,2.03,1.98
+Request Latency (ms),581.51,515.10,662.99,660.08,648.45,633.90,590.28,584.05,555.14,531.12,523.11,516.70
+Inter Token Latency (ms),2.79,2.79,2.80,2.80,2.80,2.80,2.79,2.79,2.79,2.79,2.79,2.79
+Output Token Throughput Per User (tokens/sec/user),358.11,357.62,358.47,358.46,358.43,358.39,358.28,358.24,357.96,357.76,357.69,357.64
+Output Sequence Length (tokens),201.60,178.00,231.00,229.96,225.80,220.60,205.00,202.00,192.00,183.60,180.80,178.56
+Input Sequence Length (tokens),515.60,430.00,559.00,558.52,556.60,554.20,547.00,546.00,496.00,456.40,443.20,432.64
+
+Metric,Value
+Output Token Throughput (tokens/sec),346.47
+Request Throughput (per sec),1.72
+Request Count (count),5.00
