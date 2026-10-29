@@ -88,10 +88,10 @@
 - [ ] **Exit test:** explain why small-batch decode is launch-overhead-bound and how CUDA graphs fix it.
 
 ### Week 9 — Profiling real PyTorch models
-- [ ] Profile your `llama.py` decode with `nsys` and `torch.profiler`. Identify: top kernels by time, gaps between kernels (launch overhead / Python), memory copies.
-- [ ] Apply `torch.compile` and re-profile. Identify which ops got fused.
+- [x] Profile your `llama.py` decode with `nsys` and `torch.profiler`. Identify: top kernels by time, gaps between kernels (launch overhead / Python), memory copies.
+- [x] Apply `torch.compile` and re-profile. Identify which ops got fused.
 - [ ] Read: PyTorch internals overview (ezyang's blog), and how dispatch reaches a CUDA kernel.
-- [ ] **Deliverable:** annotated profile of one decode step before/after `torch.compile`.
+- [x] **Deliverable:** annotated profile of one decode step before/after `torch.compile`.
 - [ ] **Exit test:** you can look at an `nsys` timeline of an unknown model and say where the time goes and why.
 - [ ] **Phase 1 write-up:** "From 1% to 50% of cuBLAS: what each optimization actually does to the hardware."
 
@@ -138,7 +138,7 @@
 
 ### Week 14 — Read vLLM and SGLang source
 - [ ] vLLM (V1 architecture): trace one request through `EngineCore` → scheduler → KV cache manager → model runner → attention backend → sampler. Read the scheduler's admission logic and the chunked-prefill and prefix-caching code paths. Note the CUDA-graph capture code.
-- [ ] SGLang: read RadixAttention / the radix tree cache, and the scheduler. Compare design choices to vLLM.
+- [x] SGLang: read RadixAttention / the radix tree cache, and the scheduler. Compare design choices to vLLM.
 - [ ] Read Sarathi-Serve and map its ideas to the code you just read.
 - [ ] **Deliverable:** a written "request lifecycle" doc for vLLM with file/function pointers, and a table of vLLM vs. SGLang design differences.
 - [ ] **Exit test:** given a feature (prefix caching, chunked prefill, speculative decoding), point to where in vLLM it lives and what data structures it touches.
