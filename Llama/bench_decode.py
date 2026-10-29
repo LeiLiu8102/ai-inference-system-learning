@@ -16,6 +16,8 @@ import torch
 
 from model import GPTConfig, GPT
 
+from torch.profiler import profile, ProfilerActivity
+
 # -----------------------------------------------------------------------------
 out_dir = 'out-llama-shakespeare'
 device = 'cuda' if torch.cuda.is_available() else ('mps' if torch.backends.mps.is_available() else 'cpu')
@@ -48,6 +50,7 @@ for k in list(state_dict): # present only if trained with compile=True
         state_dict[k[len('_orig_mod.'):]] = state_dict.pop(k)
 model.load_state_dict(state_dict)
 model.eval().to(device) # eval() matters: this checkpoint has dropout=0.2
+model = torch.compile(model)
 
 print(f"{ckpt_path}: iter {ckpt['iter_num']}, val loss {float(ckpt['best_val_loss']):.4f}")
 print(f"n_layer={conf.n_layer} n_head={conf.n_head} n_kv_head={conf.n_kv_head} "
@@ -58,6 +61,10 @@ print(f"device={device} batch_size={batch_size} prompt_len={prompt_len} "
 
 torch.manual_seed(seed)
 prompt = torch.randint(0, conf.vocab_size, (batch_size, prompt_len), device=device)
+
+# import torch._dynamo as dynamo
+# explanation = dynamo.explain(model)(prompt, start_pos=0)
+# print(explanation)
 
 def run(n, use_cache, reps=1):
     best, out = float('inf'), None
@@ -70,6 +77,14 @@ def run(n, use_cache, reps=1):
     return best, out
 
 print("\nwarming up...")
+
+print("\nprofiling...")
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+    run(64, use_cache=True)
+prof.export_chrome_trace("trace.json")
+print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=15))
+
+
 for use_cache in (False, True):
     run(8, use_cache)
 
