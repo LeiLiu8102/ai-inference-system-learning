@@ -58,10 +58,11 @@ things happen first:
 > GQA only changes *which* k is reused across a group of q heads; it doesn't
 > change the `T x T` shape.
 
-**sample**: `(T, C) @ (V, C) -> (T, V)`, but only the **last** position's
-logits get sampled (that's the 1st generated token). The other `T-1`
-positions' logits are computed but thrown away — their hidden states were
-only needed to produce K/V for the attention above, not to generate a token.
+**sample** (= LM head): `(T, C) @ (V, C) -> (T, V)`, but only the **last**
+position's logits get sampled (that's the 1st generated token). The other
+`T-1` positions' logits are computed but thrown away — their hidden states
+were only needed to produce K/V for the attention above, not to generate a
+token. (See TP section below for how this step splits under TP.)
 
 ## KV cache
 
@@ -96,6 +97,8 @@ Store the `(token_id -> position in page)` mapping in a **radix tree**:
   sampled, so there's near-zero chance another request generates the exact
   same continuation). Instead: write once, when the **whole request
   finishes** (prompt + everything it generated, inserted as one chunk).
+
+If not allocate by page on demand, we end up with either wasting memory or fragemnted memory
 
 ```text
 cache size = 2 * num_pages * page_size * n_kv_heads_local * hs * n_layers
@@ -211,6 +214,7 @@ What each TP rank carries (Llama naming: `qkv_proj`/`o_proj`,
 | `o_proj` | `(n_q_heads_local * hs, C)` | row (input = this GPU's local attn output) | **`all_reduce`** — every GPU gets back the complete hidden state before the next RMSNorm |
 | `gate_up_proj` (scale up) | `(C, 2 * H / num_gpus)` | column | none — `silu_and_mul` is elementwise, stays local |
 | `down_proj` (scale down) | `(H / num_gpus, C)` | row | **`all_reduce`** — same reason as `o_proj` |
+| LM head (`W_emb`, the "sample" step) | `(V/num_gpus, C)` | split along **V** (vocab), not C — a different case, see note below | **`all_gather`** — concatenate vocab slices, not sum them |
 
 So per transformer block: exactly **2 `all_reduce` calls** (after `o_proj`,
 after `down_proj`). Everything else (`qkv_proj`, attention itself,
@@ -223,3 +227,20 @@ gets **replicated** across the GPUs that own query heads mapped to it
 (`n_kv_heads_local = 1` on each, same kv head computed redundantly on
 multiple GPUs) — requires `num_gpus % n_kv_heads == 0`. Query heads
 (`n_q_heads_local`) are always evenly split, never replicated.
+
+**LM head is `all_gather`, not `all_reduce` — different split axis.** The LM
+head is just `x @ W_emb^T` — a dot product between the final hidden state and
+every token's embedding row (`W_emb: (V, C)`). All the weights above split
+along **C** (the summed dim) or the output dim of a per-GPU-head slice; the
+LM head instead splits along **V** (vocab_size) — each rank stores embeddings
+for only a slice of the vocabulary. `x` going in is already complete (fully
+`all_reduce`d after the last `down_proj`), so each rank computes
+`logits_local = x @ W_emb_local^T` -> `(T, V/num_gpus)`, a **different slice
+of the vocabulary's logits**, not a partial sum of the same thing. Summing
+these would produce garbage (each rank's numbers refer to different vocab
+IDs) — concatenating them (`all_gather`) is what's correct. After that, every
+rank holds the full `(T, V)` logits, identical across ranks, and sampling
+(`argmax`/softmax/top-k/top-p) runs independently and locally on each rank
+with no further communication — same input + same seed + same call order ->
+same sampled token everywhere. `engine/sample.py`'s `Sampler.sample()` has
+zero TP-aware code; it assumes the logits it receives are already complete.
