@@ -79,9 +79,10 @@ IO (exp 1 showed local shard→GPU load is only ~3.2s). If we persist the HF cac
 on a PVC across pod restarts, a pod landing on an already-warm PVC should skip the
 download and show weight-load time close to that ~3s floor.
 
-**setup**: `learnings/hf-cache-pvc.yaml` — 40Gi `gp3-wait-delete-default` PVC,
-mounted at `/root/.cache/huggingface` in `learnings/test_pod.yaml` (back on the
-full `v0.5.22` image). Run A: pod created against the empty PVC (expected to behave
+**setup**: [`manifests/hf-cache-pvc.yaml`](manifests/hf-cache-pvc.yaml) — 40Gi
+`gp3-wait-delete-default` PVC, mounted at `/root/.cache/huggingface` in
+`test_pod.yaml` (kept in the sglang repo's `learnings/` dir, not mirrored here;
+back on the full `v0.5.22` image). Run A: pod created against the empty PVC (expected to behave
 like baseline, populating the cache). Run B: pod deleted and recreated against the
 now-warm PVC, same node, same image (already cached on this node from exp 1/2 too).
 
@@ -169,8 +170,10 @@ skipping disk and HF entirely. Should beat both the ~125 MB/s download and the
 ~125 MB/s PVC by a wide margin, since it's a raw intra-node GPU-to-GPU/socket
 transfer instead of pulling from an external or capacity-limited store.
 
-**setup**: one g5.12xlarge has only 4 GPUs, so split 2+2: `sglang-seed` and
-`sglang-client`, both `Qwen/Qwen2.5-14B-Instruct` bf16, `--tp-size 2` (same
+**setup**: one g5.12xlarge has only 4 GPUs, so split 2+2: `sglang-seed`
+([`manifests/rfork-seed-pod.yaml`](manifests/rfork-seed-pod.yaml)) and
+`sglang-client` ([`manifests/rfork-client-pod.yaml`](manifests/rfork-client-pod.yaml)),
+both `Qwen/Qwen2.5-14B-Instruct` bf16, `--tp-size 2` (same
 parallelism required on both sides), same pod, different IPs. Seed starts
 normally (plain HF-download boot — also a second TP=2 baseline). Client adds
 `--load-format remote_instance --remote-instance-weight-loader-backend nccl

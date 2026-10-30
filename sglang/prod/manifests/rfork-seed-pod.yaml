@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sglang-seed
+  namespace: my-namespace
+  labels:
+    app: sglang-seed
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    example.com/instancegroup: gpu-node-pool
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: kserve-gpu-g5
+      effect: NoSchedule
+  containers:
+    - name: sglang
+      image: docker.io/lmsysorg/sglang:v0.5.22
+      imagePullPolicy: IfNotPresent
+      command: ["python3", "-m", "sglang.launch_server"]
+      args:
+        - "--model-path"
+        - "Qwen/Qwen2.5-14B-Instruct"
+        - "--host"
+        - "0.0.0.0"
+        - "--port"
+        - "30000"
+        - "--tp-size"
+        - "2"
+        - "--mem-fraction-static"
+        - "0.82"
+      resources:
+        requests:
+          cpu: "8"
+          memory: 24Gi
+          nvidia.com/gpu: "2"
+        limits:
+          cpu: "16"
+          memory: 48Gi
+          nvidia.com/gpu: "2"
+      ports:
+        - containerPort: 30000
+        - containerPort: 31001
+        - containerPort: 31002
+      volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 10Gi
