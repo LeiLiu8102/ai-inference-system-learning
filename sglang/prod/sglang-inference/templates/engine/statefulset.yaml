@@ -1,0 +1,102 @@
+{{- if .Values.engine.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  # StatefulSet (not Deployment) so each replica gets a stable, predictable DNS
+  # name under the headless service below — the router needs to address a
+  # *specific* replica, not round-robin through a Service VIP
+  # (system-design.md §1/§3.1). This gives stable addressing only; it does NOT
+  # by itself make the router discover new/removed replicas — see the router
+  # template's comment and system-design.md risk #1.
+  serviceName: {{ $fullname }}-headless
+  podManagementPolicy: Parallel
+  # Always set, even once the HPA owns this StatefulSet's replica count.
+  # Omitting this field when hpa.enabled is a real bug we hit: the API server
+  # does NOT treat a missing `replicas` as "leave it alone" on update — it
+  # resets to the schema default (1), which briefly scaled this down below
+  # minReplicas and killed a pod, until the HPA controller's next reconcile
+  # corrected it back up. Keeping this set means a `helm upgrade` can instead
+  # fight the HPA back to `engine.replicaCount` — a known, bounded annoyance,
+  # not a surprise scale-to-1.
+  replicas: {{ .Values.engine.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "sglang-inference.selectorLabels" $comp | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sglang-inference.labels" . | nindent 8 }}
+        {{- include "sglang-inference.selectorLabels" $comp | nindent 8 }}
+    spec:
+      nodeSelector:
+        {{- toYaml .Values.gpuNode.nodeSelector | nindent 8 }}
+      tolerations:
+        {{- toYaml .Values.gpuNode.tolerations | nindent 8 }}
+      containers:
+        - name: sglang
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python3", "-m", "sglang.launch_server"]
+          args:
+            - "--model-path"
+            - {{ .Values.model.path | quote }}
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.engine.port | quote }}
+            - "--tp-size"
+            - {{ .Values.engine.tpSize | quote }}
+            - "--mem-fraction-static"
+            - {{ .Values.engine.memFractionStatic | quote }}
+            {{- if .Values.metrics.enabled }}
+            - "--enable-metrics"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.engine.port }}
+          resources:
+            {{- toYaml .Values.engine.resources | nindent 12 }}
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+          # cold-start.md measured a 586s worst-case cold start on this node
+          # (cold image pull + HF download + CUDA graph capture) — budget the
+          # startup probe off that measured data instead of guessing a number.
+          # /health isn't a cheap ping — SGLang runs a tiny real generate through
+          # the scheduler to verify the pipeline end-to-end, so it can take
+          # longer than the default 1s httpGet timeout, especially while
+          # another replica on the node is mid-cold-start. Observed in practice:
+          # readiness flapped (Ready -> NotReady -> Ready) on timeout alone,
+          # containers never actually crashed.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 10
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.engine.shmSizeLimit }}
+{{- end }}

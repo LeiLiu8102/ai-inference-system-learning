@@ -1,0 +1,19 @@
+{{- if .Values.engine.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-headless
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.engine.port }}
+      targetPort: http
+{{- end }}

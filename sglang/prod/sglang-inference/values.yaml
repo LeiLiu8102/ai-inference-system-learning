@@ -1,0 +1,136 @@
+# Default values for sglang-inference.
+# See ../system-design.md for the design this implements and its open risks.
+# Components are off by default except `engine`, matching system-design.md's
+# phased build order — turn router/metrics/hpa/gateway on as each step is verified.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: docker.io/lmsysorg/sglang
+  tag: v0.5.22
+  pullPolicy: IfNotPresent
+
+model:
+  path: Qwen/Qwen2.5-7B-Instruct
+
+# This node is tainted/labeled by the platform as a shared kserve-inference GPU
+# pool (system-design.md §0). Only engine pods get this nodeSelector/toleration —
+# router/gateway deliberately do not, so they land on ordinary CPU nodes.
+gpuNode:
+  nodeSelector:
+    example.com/instancegroup: gpu-node-pool
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: kserve-gpu-g5
+      effect: NoSchedule
+
+engine:
+  enabled: true
+  port: 30000
+  replicaCount: 2 # steady-state; ignored once hpa.enabled (HPA owns replica count)
+  tpSize: 1
+  memFractionStatic: "0.85"
+  resources:
+    requests:
+      cpu: "8"
+      memory: 32Gi
+      nvidia.com/gpu: "1"
+    limits:
+      cpu: "16"
+      memory: 48Gi
+      nvidia.com/gpu: "1"
+  shmSizeLimit: 10Gi
+
+pdb:
+  enabled: false
+  minAvailable: 1
+
+router:
+  enabled: false # torn down after the sgl-model-gateway/llm-d comparison experiment began
+  # Overrides the chart-wide fullname for just this component (see
+  # _helpers.tpl componentFullname) — renaming it doesn't touch the engine
+  # StatefulSet's name/resources.
+  nameOverride: inference-router
+  # Resolves system-design.md risk #1: the router's built-in k8s watch
+  # (confirmed via --help: --service-discovery/--selector/
+  # --service-discovery-namespace) instead of a worker list fixed at
+  # Helm-render time. Needs a ServiceAccount + Role granting get/list/watch
+  # on pods (templates/router/serviceaccount.yaml, rbac.yaml).
+  serviceDiscovery:
+    enabled: true
+  # Dedicated router/gateway image (plain ubuntu + compiled Rust wheel, no
+  # CUDA/PyTorch) instead of the full engine image — same entrypoint
+  # (`python3 -m sglang_router.launch_router`, see docker/gateway.Dockerfile
+  # in the sglang repo), but a fraction of the size since the router never
+  # touches a GPU. Tag matches the sglang-router version actually running
+  # (0.3.2, confirmed via --help/behavior).
+  image:
+    repository: docker.io/lmsysorg/sgl-model-gateway
+    tag: v0.3.2
+  port: 8000
+  policy: cache_aware
+  resources:
+    requests:
+      cpu: "1"
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+# Raw metric names SGLang exposes under --enable-metrics. Placeholder pending
+# verification against this version's actual /metrics output (system-design.md
+# §0) — confirm with `kubectl exec <engine-pod> -- curl -s localhost:<port>/metrics`
+# before trusting these, then correct here.
+metrics:
+  enabled: true # build-order step 3, metric names confirmed against real /metrics output
+  # Cluster-enforced floor: a Kyverno admission policy rejects VMServiceScrape
+  # objects with interval < 60s (platform-wide guardrail against overloading
+  # the shared VictoriaMetrics). This caps how fast the HPA's queue-depth/KV
+  # signal can possibly update — factor into hpa.behavior.scaleUp expectations.
+  scrapeInterval: 60s
+  rawQueueDepthMetric: sglang:num_queue_reqs
+  rawKvUsageMetric: sglang:token_usage
+
+hpa:
+  enabled: false # disabled for manual scaling experiment
+  minReplicas: 2
+  maxReplicas: 4
+  # Average waiting-queue depth per pod that triggers a scale-up (autoscaling.md
+  # §2a — queue depth is the earliest leading-trigger signal).
+  queueDepthTarget: "5"
+  # Average KV-cache utilization (0-1 ratio) that triggers a scale-up — second,
+  # independent leading trigger per autoscaling.md §2a. HPA scales on whichever
+  # of the two metrics implies more replicas.
+  kvUsageTarget: "0.8"
+  behavior:
+    scaleDown:
+      # autoscaling.md §6: scale-down must not kill a pod mid-generation. This
+      # window is a blunt stand-in for real cordon-then-drain (system-design.md
+      # risk #2, not yet designed) — long enough to avoid flapping, not a
+      # substitute for an actual drain signal.
+      stabilizationWindowSeconds: 600
+    scaleUp:
+      stabilizationWindowSeconds: 60
+
+gateway:
+  enabled: false # turn on in build-order step 4
+  nameOverride: inference-gateway # see router.nameOverride comment
+  image:
+    repository: docker.io/envoyproxy/envoy
+    tag: v1.31-latest
+  port: 8080
+  service:
+    type: ClusterIP
+  resources:
+    requests:
+      cpu: "500m"
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  rateLimit:
+    maxTokens: 100
+    tokensPerFill: 100
+    fillInterval: 1s

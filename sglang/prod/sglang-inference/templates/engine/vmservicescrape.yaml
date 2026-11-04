@@ -1,0 +1,19 @@
+{{- if .Values.metrics.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "sglang-inference.selectorLabels" $comp | nindent 6 }}
+  endpoints:
+    - path: /metrics
+      port: http
+      interval: {{ .Values.metrics.scrapeInterval }}
+{{- end }}

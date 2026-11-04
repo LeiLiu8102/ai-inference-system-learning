@@ -1,0 +1,46 @@
+{{- if .Values.hpa.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $fullname }}
+  minReplicas: {{ .Values.hpa.minReplicas }}
+  maxReplicas: {{ .Values.hpa.maxReplicas }}
+  behavior:
+    {{- toYaml .Values.hpa.behavior | nindent 4 }}
+  metrics:
+    # Both are recorded by templates/engine/vmrule.yaml from SGLang's raw
+    # gauges — see that file for the metric-surfacing mechanism (copied from
+    # barker-go's VMRule -> HPA Object-against-Service pattern).
+    - type: Object
+      object:
+        describedObject:
+          apiVersion: v1
+          kind: Service
+          name: {{ $fullname }}-headless
+        metric:
+          name: sglang_queue_depth_avg
+        target:
+          type: Value
+          value: {{ .Values.hpa.queueDepthTarget | quote }}
+    - type: Object
+      object:
+        describedObject:
+          apiVersion: v1
+          kind: Service
+          name: {{ $fullname }}-headless
+        metric:
+          name: sglang_kv_usage_avg
+        target:
+          type: Value
+          value: {{ .Values.hpa.kvUsageTarget | quote }}
+{{- end }}

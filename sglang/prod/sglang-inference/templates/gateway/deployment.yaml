@@ -1,0 +1,40 @@
+{{- if .Values.gateway.enabled }}
+{{- $comp := dict "ctx" . "component" "gateway" "override" .Values.gateway.nameOverride }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sglang-inference.selectorLabels" $comp | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sglang-inference.labels" . | nindent 8 }}
+        {{- include "sglang-inference.selectorLabels" $comp | nindent 8 }}
+    spec:
+      # Deliberately no nodeSelector/toleration — stays off the GPU node pool,
+      # same reasoning as the router (system-design.md §1).
+      containers:
+        - name: envoy
+          image: "{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
+          args: ["-c", "/etc/envoy/envoy.yaml"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/envoy
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+{{- end }}

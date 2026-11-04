@@ -1,0 +1,19 @@
+{{- if .Values.gateway.enabled }}
+{{- $comp := dict "ctx" . "component" "gateway" "override" .Values.gateway.nameOverride }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  type: {{ .Values.gateway.service.type }}
+  selector:
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.gateway.port }}
+      targetPort: http
+{{- end }}

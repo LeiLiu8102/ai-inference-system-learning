@@ -1,0 +1,70 @@
+{{- if .Values.router.enabled }}
+{{- $comp := dict "ctx" . "component" "router" "override" .Values.router.nameOverride }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+{{- $engineComp := dict "ctx" . "component" "engine" }}
+{{- $engineFullname := include "sglang-inference.componentFullname" $engineComp }}
+{{- $chartName := include "sglang-inference.name" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sglang-inference.selectorLabels" $comp | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sglang-inference.labels" . | nindent 8 }}
+        {{- include "sglang-inference.selectorLabels" $comp | nindent 8 }}
+    spec:
+      # Deliberately no nodeSelector/toleration — the router doesn't touch a
+      # GPU and must not compete for the GPU node pool (system-design.md §1,
+      # per explicit instruction to keep gateway/client off the GPU node).
+      {{- if .Values.router.serviceDiscovery.enabled }}
+      serviceAccountName: {{ $fullname }}
+      {{- end }}
+      containers:
+        - name: router
+          image: "{{ .Values.router.image.repository }}:{{ .Values.router.image.tag }}"
+          command: ["python3", "-m", "sglang_router.launch_router"]
+          args:
+            {{- if .Values.router.serviceDiscovery.enabled }}
+            # Confirmed working, closes system-design.md risk #1: router
+            # watches the k8s API directly for pods matching this selector
+            # instead of a worker list fixed at Helm-template time, so it
+            # picks up replicas added/removed after a manual `kubectl scale`
+            # or (once unblocked) the HPA, with no restart.
+            - "--service-discovery"
+            - "--service-discovery-namespace"
+            - {{ .Release.Namespace }}
+            - "--service-discovery-port"
+            - {{ .Values.engine.port | quote }}
+            - "--selector"
+            - "app.kubernetes.io/name={{ $chartName }}"
+            - "app.kubernetes.io/instance={{ .Release.Name }}"
+            - "app.kubernetes.io/component=engine"
+            {{- else }}
+            # Static snapshot of the steady-state replica count at Helm-render
+            # time — does not track scale-up/down. See router.serviceDiscovery.
+            - "--worker-urls"
+            {{- range $i := until (int .Values.engine.replicaCount) }}
+            - "http://{{ $engineFullname }}-{{ $i }}.{{ $engineFullname }}-headless:{{ $.Values.engine.port }}"
+            {{- end }}
+            {{- end }}
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - {{ .Values.router.port | quote }}
+            - "--policy"
+            - {{ .Values.router.policy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.router.port }}
+          resources:
+            {{- toYaml .Values.router.resources | nindent 12 }}
+{{- end }}

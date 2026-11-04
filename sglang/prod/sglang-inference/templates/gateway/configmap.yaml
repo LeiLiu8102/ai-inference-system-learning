@@ -1,0 +1,72 @@
+{{- if .Values.gateway.enabled }}
+{{- $comp := dict "ctx" . "component" "gateway" "override" .Values.gateway.nameOverride }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+{{- $routerComp := dict "ctx" . "component" "router" "override" .Values.router.nameOverride }}
+{{- $routerFullname := include "sglang-inference.componentFullname" $routerComp }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-config
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+data:
+  envoy.yaml: |
+    static_resources:
+      listeners:
+        - name: listener_http
+          address:
+            socket_address: { address: 0.0.0.0, port_value: {{ .Values.gateway.port }} }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: ingress_http
+                    route_config:
+                      name: local_route
+                      virtual_hosts:
+                        - name: sglang
+                          domains: ["*"]
+                          routes:
+                            - match: { prefix: "/" }
+                              route: { cluster: sglang_router }
+                    http_filters:
+                      # Basic admission-control placeholder (autoscaling.md §7 —
+                      # fast, second-scale levers before replica autoscaling
+                      # kicks in). Tune via values.gateway.rateLimit.
+                      - name: envoy.filters.http.local_ratelimit
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+                          stat_prefix: http_local_rate_limiter
+                          token_bucket:
+                            max_tokens: {{ .Values.gateway.rateLimit.maxTokens }}
+                            tokens_per_fill: {{ .Values.gateway.rateLimit.tokensPerFill }}
+                            fill_interval: {{ .Values.gateway.rateLimit.fillInterval }}
+                          filter_enabled:
+                            runtime_key: local_rate_limit_enabled
+                            default_value: { numerator: 100, denominator: HUNDRED }
+                          filter_enforced:
+                            runtime_key: local_rate_limit_enforced
+                            default_value: { numerator: 100, denominator: HUNDRED }
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        - name: sglang_router
+          connect_timeout: 5s
+          type: STRICT_DNS
+          lb_policy: ROUND_ROBIN
+          load_assignment:
+            cluster_name: sglang_router
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: {{ $routerFullname }}
+                          port_value: {{ .Values.router.port }}
+    admin:
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 9901 }
+{{- end }}

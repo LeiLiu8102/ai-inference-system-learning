@@ -1,0 +1,9 @@
+apiVersion: v2
+name: sglang-inference
+description: >
+  Learning-scale production LLM inference system (Envoy gateway + SGLang
+  cache-aware router + autoscaled SGLang engine replicas) on a shared
+  g5.12xlarge node. See ../system-design.md for the design and open risks.
+type: application
+version: 0.1.0
+appVersion: "v0.5.22"

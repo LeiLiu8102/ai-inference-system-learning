@@ -1,0 +1,16 @@
+{{- if .Values.pdb.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "sglang-inference.selectorLabels" $comp | nindent 6 }}
+{{- end }}

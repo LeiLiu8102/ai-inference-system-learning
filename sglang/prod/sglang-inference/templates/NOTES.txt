@@ -1,0 +1,35 @@
+{{- $engineComp := dict "ctx" . "component" "engine" }}
+{{- $engineFullname := include "sglang-inference.componentFullname" $engineComp }}
+sglang-inference ({{ .Release.Name }}) deployed to namespace {{ .Release.Namespace }}.
+
+Enabled components:
+  engine:  {{ .Values.engine.enabled }}
+  router:  {{ .Values.router.enabled }}
+  metrics: {{ .Values.metrics.enabled }}
+  hpa:     {{ .Values.hpa.enabled }}
+  gateway: {{ .Values.gateway.enabled }}
+
+{{- if .Values.engine.enabled }}
+
+Build-order step 1 — verify the engine pods, and check the GPU time-slicing
+collision risk (system-design.md §2) BEFORE touching router/metrics/gateway:
+
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/component=engine -w
+
+  # once both are Running, compare physical GPU identity across replicas —
+  # if any UUID repeats, two replicas are sharing one physical A10G:
+  for p in {{ $engineFullname }}-0 {{ $engineFullname }}-1; do
+    echo "$p:"; kubectl -n {{ .Release.Namespace }} exec "$p" -- nvidia-smi -L
+  done
+
+  # quick direct health/generate check against one replica:
+  kubectl -n {{ .Release.Namespace }} port-forward {{ $engineFullname }}-0 {{ .Values.engine.port }}:{{ .Values.engine.port }}
+  curl -s localhost:{{ .Values.engine.port }}/health
+{{- end }}
+
+{{- if .Values.metrics.enabled }}
+
+Confirm the custom metric actually resolves before trusting the HPA (system-design.md §0):
+
+  kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1/namespaces/{{ .Release.Namespace }}/services/{{ $engineFullname }}-headless/sglang_queue_depth_avg"
+{{- end }}

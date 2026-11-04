@@ -1,0 +1,36 @@
+{{- if .Values.metrics.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+{{/*
+Recording rules that alias SGLang's raw gauges into named series the HPA can
+reference as Object metrics against the headless Service. Pattern copied from
+~/workspace/barker-go/ci/helm/barker-go/templates/custom-metrics.yaml (VMRule
+-> HPA `type: Object` against a Service name) — confirmed working in this
+cluster already, so no platform-team ticket needed to surface a new metric.
+Raw metric names are placeholders pending verification (values.yaml comment,
+system-design.md §0) — correct `rawQueueDepthMetric`/`rawKvUsageMetric` once
+the real /metrics output is checked.
+*/}}
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMRule
+metadata:
+  name: {{ $fullname }}-custom-metrics
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    {{- include "sglang-inference.selectorLabels" $comp | nindent 4 }}
+spec:
+  groups:
+    - name: sglang-engine-autoscaling-metrics
+      interval: 15s
+      rules:
+        - record: sglang_queue_depth_avg
+          expr: avg({{ .Values.metrics.rawQueueDepthMetric }}{namespace="{{ .Release.Namespace }}", service="{{ $fullname }}-headless"})
+          labels:
+            namespace: {{ .Release.Namespace }}
+            service: {{ $fullname }}-headless
+        - record: sglang_kv_usage_avg
+          expr: avg({{ .Values.metrics.rawKvUsageMetric }}{namespace="{{ .Release.Namespace }}", service="{{ $fullname }}-headless"})
+          labels:
+            namespace: {{ .Release.Namespace }}
+            service: {{ $fullname }}-headless
+{{- end }}
