@@ -12,6 +12,7 @@ Code-level stuff that came up while going through `flags.md` but is really about
 - [6. Prefill vs. decode scheduling — why chunked prefill stalls running decode](#6-prefill-vs-decode-scheduling--why-chunked-prefill-stalls-running-decode)
 - [7. How SWA KV cache actually works (write vs. read, and eviction)](#7-how-swa-kv-cache-actually-works-write-vs-read-and-eviction)
 - [8. The overlap scheduler: FutureMap, and why launch-before-read is safe](#8-the-overlap-scheduler--futuremap-and-why-launch-before-read-is-safe)
+- [9. Dynamic chunking: why profiling one variable is enough](#9-dynamic-chunking-why-profiling-one-variable-is-enough)
 
 ---
 
@@ -245,3 +246,39 @@ elif self.publish_ready is not None:
 ### 8.4 overlap is a per-batch decision, not a global on/off switch
 
 even with `disable_overlap_schedule=False`, `is_disable_overlap_for_batch` (`scheduler.py:2131-2151`) can force the non-overlapped path for a specific pair of batches — concretely, two back-to-back prefill/extend batches, gated behind `SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP`. the comment in the code states the tradeoff directly: this protects the first prefill batch's TTFT (no lagged processing delaying when its result is actually read) at a small cost to aggregate throughput. so "overlap enabled" doesn't mean every single iteration overlaps — the scheduler opts out per batch-pair when it judges the latency cost isn't worth it.
+
+---
+
+## 9. Dynamic chunking: why profiling one variable is enough
+
+cross-referenced from `flags.md` §9 (`enable_dynamic_chunking`). prefill time for one chunk genuinely depends on *two* numbers — the chunk's own size (`extend_len`) and how much history already precedes it (`prefix_len`/`history_len`). `DynamicChunkSizer` (`scheduler_components/dynamic_chunk_sizer.py`) only ever profiles *one* variable, `l`. this section is about why that's not a missing dimension — it's a deliberate encoding of both.
+
+### 9.1 what `l` actually is during profiling
+
+`_profile_prefill_latency` (`dynamic_chunk_sizer.py:133-264`) builds synthetic requests that are each prefilled **from scratch, in a single forward call** — `req.init_next_round_input(self.tree_cache)` on a fresh `Req` with no matched prefix, `extend_end = len(input_ids)`. so for sample `i`, `seq_lens[i] = l` is simultaneously "this chunk's size" *and* "the cumulative length so far" — the two numbers coincide only because `prefix_len = 0` for every sample. `f(l)` is fit as a cumulative, from-zero cost curve: "cost of prefilling a brand-new sequence of total length `l` in one shot," not "cost of a chunk of size `l`" in the general sense.
+
+### 9.2 why a from-zero cumulative curve is enough to derive any chunk-with-prefix cost
+
+causal attention makes this exact, not approximate: query position `i`'s attention cost only depends on keys at positions `≤ i` — never on anything after it, and never on whether the sequence was computed in one call or several. so the total attention FLOPs for processing tokens `1..L+x` is identical whether you:
+
+- do it in one call (what `f(L+x)` measures), or
+- do `1..L` in one call, then `L+1..L+x` as a second call reading `L` tokens of cache as prefix
+
+both decompose to `Σ_{i=1}^{L} cost(i) + Σ_{i=L+1}^{L+x} cost(i)` — the *sum* doesn't care where you cut it. so:
+
+```
+f(L+x) - f(L)  ==  the cost of extending an already-L-long sequence by x more tokens
+```
+
+this is why `predict_next_chunk_size` (`dynamic_chunk_sizer.py:351-420`) never evaluates `f` at a bare chunk size — it only ever evaluates it at two *cumulative* positions and takes the difference:
+
+```python
+# f(L+x) - f(L) = T expands to a*x^2 + (2aL + b)*x - T = 0
+B = 2 * self.quadratic_coeff_a * history_len + self.linear_coeff_b   # dynamic_chunk_sizer.py:370
+```
+
+`history_len` (passed in from `scheduler.py:4139`, `self.chunked_req.prefix_len`) is always the *cumulative* length processed so far — never the chunk's own size. the chunk size `x` is the unknown being solved for: the gap between two points on the cumulative curve whose heights differ by exactly `target_latency`.
+
+### 9.3 the one thing this hides: per-call fixed overhead doesn't compound
+
+`f(l) = a·l² + b·l + c` — the constant `c` (kernel-launch/Python scheduling overhead for one forward call) cancels out of every difference (`f(L+x) - f(L)`, and `target_latency = f(base) - f(0)`). that's an implicit assumption: splitting a sequence into more chunks is assumed to add essentially nothing beyond the attention/MLP cost captured by `a·l² + b·l` — the fixed per-call overhead `c` is charged once in the model, not once per actual chunk. in reality each additional chunk really does pay its own kernel-launch/scheduling overhead, so the model slightly undercounts cost as the number of chunks grows; this is accepted because `c` is small relative to the `O(l²)` attention term the model is actually trying to track.

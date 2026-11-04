@@ -13,14 +13,12 @@ metric vocabulary (TTFT/TPOT/throughput/goodput/MFU/...) is in [metrics.md](metr
 - [ ] `max_queued_requests`
 - [ ] kv_cache related *(no single flag — see [§3](#3-kv_cache-related----turns-out-theres-no-single-dedicated-flag))*
 - [x] `chunked_prefill_size` / `max_prefill_tokens`
-- [ ] `prefill_decode_interval` / `prefill_decode_interval_min_bs`
-- [ ] `enable_dynamic_chunking`
+- [x] `prefill_decode_interval` / `prefill_decode_interval_min_bs`
+- [x] `enable_dynamic_chunking`
 - [ ] `prefill_max_requests`
 - [x] `max_total_tokens`
 - [x] `schedule_policy`
-- [ ] priority scheduling (`enable_priority_scheduling`, `disable_priority_preemption`, `default_priority_value`, `abort_on_priority_when_disabled`, `schedule_low_priority_values_first`, `priority_scheduling_preemption_threshold`, `retraction_policy`)
-- [ ] `schedule_conservativeness`
-- [ ] `page_size` / `c128_page_size`
+- [x] `page_size` / `c128_page_size`
 - [x] `disable_hybrid_swa_memory` / `swa_full_tokens_ratio` / `swa_prefix_tails`
 - [ ] `prefill_only_disable_kv_cache`
 - [ ] `disable_chunked_prefix_cache`
@@ -171,6 +169,71 @@ same "memory pool" as §1: the KV cache data pool (`token_to_kv_pool`), not `req
 
 why use this instead of just lowering `mem_fraction_static` to shrink the KV cache for a test: `mem_fraction_static` is indirect (depends on `pre_model_load_memory`, which varies by GPU/model/what else is on the card — not reproducible) and conflates two things at once (shrinking it also *grows* the activation-memory slack from §1). `max_total_tokens` is an exact, portable token count applied after all of that's settled, so it only touches KV size — a cleaner single-variable knob for dev/debug, matching the field's own help text.
 
+### 🗺️ architecture: how one request's tokens actually get into the KV cache + radix tree ✅
+
+four separate objects, each with its own index space — the thing that confused me was treating any two of them as "the same array":
+
+| object | file | what it stores | index space |
+|---|---|---|---|
+| `KVCache` (e.g. `MHATokenToKVPool`) | `memory_pool.py:2004` / `:2183` | the actual K/V values | flat **token slot** → `(layer, head, head_dim)` tensor |
+| `PagedTokenToKVPoolAllocator` | `allocator/paged.py:136` | free-page freelist | hands out **slot indices** into the `KVCache` above |
+| `ReqToTokenPool` | `memory_pool.py:375` | per-request token→slot map | `(req_pool_idx, position in this request)` → **slot index** (into `KVCache`) |
+| `RadixCache` / `TreeNode` | `radix_cache.py:250` | shared-prefix cache | `token_ids` (key) → **slot indices** (value), same numbering as `KVCache` |
+
+**1. the pool itself** — `KVCache.size` (`memory_pool.py:2024`) = `max_total_num_tokens` (§1's budget). per-layer buffer shape (`memory_pool.py:2566`):
+```
+[size + page_size, head_num, head_dim]      # +1 page reserved for padding/dummy-token writes, real slots start at index 1
+```
+one flat slot space shared by **every** request and **every** layer — not per-request.
+
+**2. allocator hands out slots for new tokens** — `PagedTokenToKVPoolAllocator.alloc_extend()` (`allocator/paged.py:204`), called from `alloc_for_extend` (`allocation.py:374`). page math, via `get_num_new_pages` (`utils/common.py:4835`):
+```
+num_new_pages = ceil(seq_len / page_size) - ceil(prefix_len / page_size)   # NOT ceil(new_tokens/page_size) in general
+```
+only reduces to `ceil(new_tokens/page_size)` when `prefix_len` is already page-aligned (always true for anything that came out of the radix cache — see point 4). returns a flat `out_cache_loc` tensor: one `KVCache` slot index per new token.
+
+**3. `ReqToTokenPool` — the translation table between "request's own token position" and "KVCache slot"** ✅ confirmed in code, full write path:
+```
+req_to_token = torch.zeros((max_running_requests+1, max_context_len), dtype=int32)   # memory_pool.py:405
+```
+`req_to_token[req_pool_idx, pos]` = which `KVCache` slot holds token `pos` of that request. **not** the KV data itself — just int32 indices (but see §2's note: this tensor is itself a real, unbudgeted memory cost at long `max_context_len`).
+
+written in two pieces per prefill/extend, via `write_cache_indices` (`allocation.py:56`):
+```python
+req_to_token_pool.write((req_idx, slice(0, prefix_len)), prefix_tensors[i])             # allocation.py:97 — copied from the radix-tree-matched prefix's existing slots
+req_to_token_pool.write((req_idx, slice(prefix_len, seq_len)), out_cache_loc[pt:pt+extend_len])  # allocation.py:101 — newly allocated slots from step 2
+```
+decode steps append one column at a time, all running requests in one call: `batch.req_to_token_pool.write((batch.req_pool_indices, locs), out_cache_loc)` (`allocation.py:663`).
+
+**4. radix tree insert reads the row back out** — `_insert_cache` (`radix_cache.py:450`):
+```python
+kv_indices = req_to_token_pool.req_to_token[req.kv.req_pool_idx, :len(token_ids)]   # pull the whole token->slot row
+values = kv_indices[:key_len].to(torch.int64, copy=True)
+self.insert(InsertParams(key=radix_key, value=values, ...))                         # becomes TreeNode.value
+```
+`TreeNode.key` = `RadixKey.token_ids` (actual token ids), `TreeNode.value` = parallel tensor of `KVCache` slot indices — same length, same slot numbering as step 1.
+
+**node splitting is prefix-mismatch-driven, not a fixed page-size chunking scheme** — this was my main misconception. `RadixKey.match()` (`radix_cache.py:220`) finds the longest shared prefix between the inserted sequence and existing tree content, then **floors** it to a multiple of `page_size`:
+```
+matched = (matched_tokens // page_size) * page_size    # floor — opposite direction from step 2's ceil
+```
+if `matched < len(existing_node.key)`, `_split_node` (`radix_cache.py:677`) cuts the existing node at that point. so node boundaries come from **where sequences actually diverge relative to what's already in the tree** — `page_size` only forces those divergence points to land on page boundaries (so a shared prefix never ends mid-page, since the tail of a partial page isn't safely shareable); it does not pre-chunk every sequence into page-sized nodes. with `page_size == 1` this constraint is vacuous and splits can happen at any token.
+
+> **gap in my understanding, now fixed: sharing granularity is a whole page, not "match up to the mismatch point."** a mismatch *inside* a page means **zero** sharing for that entire page — not partial credit for however many tokens at the front still matched. this isn't a rounding detail, it's enforced structurally, one layer *before* `match()` even runs: child selection walks a dict keyed by `RadixKey.child_key()` (`radix_cache.py:222`), which packs the **whole `page_size`-token page** into one tuple used as the dict key (`radix_cache.py:655,658` — `child_key = key.child_key(page_size)`; `child_key in node.children.keys()`). tuple equality is all-or-nothing, so if even one token inside that page differs, the lookup misses entirely and that child is never entered — `match()`'s floor-division never gets a chance to find "10 out of 15 tokens matched." the new sequence falls through to building a **brand-new sibling node from scratch**, recomputing KV for the *whole* page, including the tokens that were actually identical.
+> — `match()`'s floor-to-page-size only matters *after* a child has already been entered (i.e. its first page matched exactly), to find where a *later* page within that node diverges. it's never what decides whether the *first* page of a candidate child is shared at all.
+> — practical implication: bigger `page_size` → larger "all-or-nothing" unit → one differing token early in a long shared conversation can silently cost a full page's worth of wasted recompute that smaller `page_size` would have still partially cached.
+
+**full pipeline for one request's extend step:**
+```
+PagedTokenToKVPoolAllocator.alloc_extend()
+  → out_cache_loc (new tokens' KVCache slots)
+write_cache_indices()
+  → req_to_token[req_pool_idx, :] = [prefix slots (from matched tree node)] + [out_cache_loc]
+request/chunk finishes
+  → RadixCache._insert_cache() reads req_to_token[req_pool_idx, :len] back out
+  → inserted as TreeNode.value, split point chosen by prefix match (floored to page_size), not by a fixed page grid
+```
+
 ---
 
 ## 4. `chunked_prefill_size` / `max_prefill_tokens` ✅
@@ -282,3 +345,39 @@ overlap isn't all-or-nothing even when enabled, either: `is_disable_overlap_for_
 - it's the simplest lever when debugging something that smells like a scheduling race: normal mode fully resolves one batch before even starting to think about the next, no lagged `result_queue` to reason about.
 
 see [code-deep-dive.md §8](code-deep-dive.md#8-the-overlap-scheduler--futuremap-and-why-launch-before-read-is-safe) for the fuller mechanism walkthrough.
+
+---
+
+## 8. `prefill_decode_interval` / `prefill_decode_interval_min_bs` ✅
+
+- default: prefill has the highest priority, can run before any pending decode batch
+- `prefill_decode_interval`: run N decode batches before running 1 prefill
+- `prefill_decode_interval_min_bs`: only enforce the above once the running decode batch has >= this many requests (small batch → let prefill in every round so it fills up)
+
+---
+
+## 9. `enable_dynamic_chunking` ✅
+
+> only matters when pipeline parallelism (PP) is on (`pp_size > 1`); no-op otherwise
+
+### PP vs TP — a different axis, not an alternative — they multiply together
+
+- **TP**: splits *each layer's weights* across GPUs; every GPU computes every layer, all-reduce after each one. needs fast interconnect (NVLink) — scales great inside a node, badly across nodes (every layer pays a cross-node sync).
+- **PP**: splits the *layers themselves* across GPUs/nodes — GPU0 holds layers 1-8, GPU1 holds 9-16, etc. a token's forward relays sequentially stage → stage. communication only happens at stage *boundaries* (pass hidden states once), not every layer — much cheaper over a slow/cross-node link.
+- not mutually exclusive — they multiply: `world_size = dp_size * tp_size * pp_size` (`server_args.py:589`). standard big-model multi-node pattern: TP inside a node (NVLink), PP across nodes. sglang's own example: DeepSeek-V3.1 @ 128K context across 4 nodes uses `--tp 8 --pp-size 4`.
+
+### why PP has bubbles — and it's mostly not about network latency
+
+a chunk doubles as a PP *micro-batch* — like a car moving through assembly-line stations. to keep the line full, every micro-batch should take the same **time** at each stage, not the same token count.
+
+sglang's own PP doc (`pipeline_parallelism.mdx`) is explicit about where the real cost is:
+- inter-stage transfer is already async/non-blocking (overlapped with the next micro-batch's compute) — engineered to not be the bottleneck.
+- the actual cost: prefill attention is ~`O(seq_len²)`, so a *fixed-token-count* chunk takes longer in wall-clock time the deeper it is into a long prompt — chunk #10 (huge prefix) takes way longer than chunk #1 (prefix 0) despite identical token count. later stages wait on it → bubble. doc's own words: these bubbles "significantly degrade the scale efficiency of larger pp ranks."
+
+### the fix: size each chunk by *time budget*, not token count
+
+profile a quadratic latency model once at startup (`DynamicChunkSizer._profile_prefill_latency`, PP rank 0 only, broadcast to all ranks so every stage's predictor agrees): run synthetic from-scratch prefills of varying length `l`, fit `f(l) = a·l² + b·l + c` (attention's `O(n²)` forces `a > 0` — checked explicitly in code, fit is rejected otherwise).
+
+target latency = `f(chunked_prefill_size) - f(0)` — whatever the *first*, statically-sized chunk takes. every later chunk, for a request already `history_len` tokens deep, solves `f(history_len + x) - f(history_len) = target_latency` for `x` — chunk size shrinks as history grows, so every chunk costs about the same wall-clock time no matter how deep into the prompt it is.
+
+see [code-deep-dive.md §9](code-deep-dive.md#9-dynamic-chunking-why-profiling-one-variable-is-enough) for why profiling only one variable (`l`, always a *cumulative* position, never the chunk's own size) is mathematically sufficient to capture both chunk size and history length.
