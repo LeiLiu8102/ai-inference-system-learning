@@ -1,0 +1,49 @@
+# Standalone nccl-tests job for Experiment 2 (Parallelism/benchmark-experiments.md).
+# Not part of the sglang-inference Helm chart — this doesn't touch the engine at all,
+# it's a pure communication-bandwidth probe on the same g5 node. Single pod, multi-GPU
+# in-process (`-g N`), no MPI/multi-pod needed for a single-node test.
+#
+# IMPORTANT: this node has GPU time-slicing enabled (nvidia.com/gpu.replicas=2 on top
+# of 4 physical A10Gs) — requesting N GPUs does NOT guarantee N distinct physical
+# devices. Always verify with `nvidia-smi -L` inside the pod before trusting results;
+# if UUIDs repeat, delete and reapply to get a different (hopefully disjoint) schedule.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nccl-test-2gpu
+  labels:
+    app.kubernetes.io/component: nccl-test
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: nccl-test
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        example.com/instancegroup: gpu-node-pool
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: kserve-gpu-g5
+          effect: NoSchedule
+      containers:
+        - name: nccl-test
+          image: public.ecr.aws/hpc-cloud/nccl-tests:cuda13.1.2-efa1.50.0-ofiv1.21.1-ncclv2.31.2-1-testsv2.20.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "=== GPU identity ==="; nvidia-smi -L
+              echo "=== topology ==="; nvidia-smi topo -m
+              echo "=== all_reduce_perf, 2 GPUs in-process ==="
+              /opt/nccl-tests/build/all_reduce_perf -b 8 -e 1G -f 2 -g 2
+          resources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+              nvidia.com/gpu: "2"
+            limits:
+              cpu: "8"
+              memory: 16Gi
+              nvidia.com/gpu: "2"
