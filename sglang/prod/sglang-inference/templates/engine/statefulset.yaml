@@ -55,9 +55,25 @@ spec:
             - {{ .Values.engine.tpSize | quote }}
             - "--mem-fraction-static"
             - {{ .Values.engine.memFractionStatic | quote }}
+            {{- if .Values.model.quantization }}
+            - "--quantization"
+            - {{ .Values.model.quantization | quote }}
+            {{- end }}
+            {{- if .Values.engine.cudaGraphMaxBsDecode }}
+            - "--cuda-graph-max-bs-decode"
+            - {{ .Values.engine.cudaGraphMaxBsDecode | quote }}
+            {{- end }}
             {{- if .Values.metrics.enabled }}
             - "--enable-metrics"
             {{- end }}
+          {{- if .Values.model.hfTokenSecretName }}
+          env:
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.model.hfTokenSecretName }}
+                  key: {{ .Values.model.hfTokenSecretKey }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.engine.port }}

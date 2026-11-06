@@ -12,7 +12,25 @@ image:
   pullPolicy: IfNotPresent
 
 model:
-  path: Qwen/Qwen2.5-7B-Instruct
+  # Community re-upload of meta-llama/Meta-Llama-3-8B-Instruct — identical
+  # weights/config.json (same architecture constants as
+  # inference-arithmetic-cheatsheet.md: 32 layers, 8 KV heads, ~8.03B params),
+  # but ungated, so no HF token/license-approval wait. Switch to the official
+  # meta-llama repo + hfTokenSecretName below once your access request clears,
+  # if you want the canonical source instead.
+  path: NousResearch/Meta-Llama-3-8B-Instruct
+  # Only used if the model path above is gated — leave blank for the
+  # NousResearch mirror. See statefulset.yaml: HF_TOKEN env is only injected
+  # when this is set.
+  hfTokenSecretName: ""
+  hfTokenSecretKey: token
+  # Quantization method flag, forwarded as `--quantization` when set (see
+  # statefulset.yaml). Leave blank for unquantized BF16 weights. For a
+  # pre-quantized AWQ repo (e.g. bartowski/Meta-Llama-3-8B-Instruct-AWQ), use
+  # "awq_marlin" — the Marlin kernel path, which targets Ampere+ (A10G is
+  # sm_86) and is the fast path for W4A16; plain "awq" uses an older,
+  # slower dequant kernel.
+  quantization: ""
 
 # This node is tainted/labeled by the platform as a shared kserve-inference GPU
 # pool (system-design.md §0). Only engine pods get this nodeSelector/toleration —
@@ -29,19 +47,78 @@ gpuNode:
 engine:
   enabled: true
   port: 30000
-  replicaCount: 2 # steady-state; ignored once hpa.enabled (HPA owns replica count)
-  tpSize: 1
-  memFractionStatic: "0.85"
+  replicaCount: 1 # single replica so bench client traffic has nowhere else to land — ignored once hpa.enabled (HPA owns replica count)
+  # TP sweep point 1: tpSize=2 — must match engine.resources.*.nvidia.com/gpu below,
+  # or sglang's --tp-size requests more ranks than the Pod actually gets scheduled.
+  tpSize: 2
+  # 0.85 OOM'd at tpSize=2 during decode CUDA graph capture (bs up to 512): custom
+  # allreduce setup failed (no CUDA P2P between these two A10Gs), falling back to
+  # NCCL, whose comm buffers + the graph capture workspace no longer fit in the
+  # ~15% per-GPU headroom left after weights+KV cache. Dropped to 0.80 to free
+  # that headroom while keeping cuda_graph_max_bs_decode at 512 (same full-range
+  # coverage as the tpSize=1 baseline, for a clean comparison).
+  memFractionStatic: "0.80"
+  # Default decode CUDA graph capture only covers batch sizes up to 48
+  # (confirmed via server_args dump: bs=[1,2,4,8,12,16,24,32,40,48]). Any
+  # decode iteration with more concurrently-running sequences than this falls
+  # back to eager execution (sglang:cuda_graph_passes_total{mode="decode_none"})
+  # — slower per-step due to kernel-launch overhead, independent of the
+  # roofline model. This confounded the Experiment 1/2 TPOT-vs-concurrency
+  # sweeps past c=48: the observed knee could be the real compute/memory
+  # crossover, or just falling off the graph-capture fast path, or both.
+  # Set to cover the full concurrency sweep range so the knee (if still
+  # present) can be attributed to physics, not graph-capture boundary.
+  cudaGraphMaxBsDecode: 512
   resources:
     requests:
-      cpu: "8"
-      memory: 32Gi
-      nvidia.com/gpu: "1"
-    limits:
       cpu: "16"
-      memory: 48Gi
-      nvidia.com/gpu: "1"
+      memory: 64Gi
+      nvidia.com/gpu: "2"
+    limits:
+      cpu: "32"
+      memory: 96Gi
+      nvidia.com/gpu: "2"
   shmSizeLimit: 10Gi
+
+# One-shot load-test Job (templates/engine/bench-job.yaml) for the Week 15/16
+# TPOT-vs-concurrency sweep (see Quantization/benchmark-experiments.md). One
+# Helm release = one sweep point: `helm upgrade` with a different
+# `--set benchmark.concurrency=N` for each point you want to measure — each
+# gets a distinct Job name (keyed off concurrency/input/output len), but
+# `helm upgrade` still PRUNES any Job absent from the new render (it's not a
+# separate release), so a prior sweep point's Job gets deleted the moment you
+# upgrade to the next one. Capture `kubectl logs` for each point immediately
+# after it completes, before moving on — don't rely on it still being there.
+benchmark:
+  enabled: true
+  image:
+    repository: docker.io/lmsysorg/sglang
+    tag: v0.5.22
+  backend: sglang
+  # numPrompts scaled with concurrency to match the original Exp1 methodology
+  # (Quantization/results/experiment1-tpot-vs-concurrency-decodeheavy.csv) —
+  # needs to sustain the target concurrency for a while, not just burst it once.
+  concurrency: 256
+  numPrompts: 512
+  # output_len >> input_len on purpose (not "kept small" as before): at
+  # input=output=50, request lifetimes were so short that most scheduler
+  # iterations were "Prefill batch" for constantly-arriving replacement
+  # requests, not "Decode batch" — confirmed via /metrics
+  # (sglang:cuda_graph_passes_total{mode=...}) and scheduler log line counts.
+  # TPOT is a client-side wall-clock inter-token time, so every iteration the
+  # scheduler spends on someone else's prefill shows up as pure queueing delay
+  # added to a running request's TPOT — that's the "interference" that was
+  # masking the memory-bound plateau. Long output_len keeps most in-flight
+  # requests in pure decode most of the time, so this effect ratio drops.
+  randomInputLen: 20
+  randomOutputLen: 500
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      cpu: "4"
+      memory: 8Gi
 
 pdb:
   enabled: false
@@ -79,10 +156,15 @@ router:
       cpu: "2"
       memory: 2Gi
 
-# Raw metric names SGLang exposes under --enable-metrics. Placeholder pending
-# verification against this version's actual /metrics output (system-design.md
-# §0) — confirm with `kubectl exec <engine-pod> -- curl -s localhost:<port>/metrics`
-# before trusting these, then correct here.
+# Raw metric names SGLang exposes under --enable-metrics. Verified against
+# this version's (v0.5.22) actual /metrics output (system-design.md §0) via
+# `kubectl exec <engine-pod> -- curl -s localhost:<port>/metrics`.
+# sglang:num_running_reqs is the closest thing to a "batch size" gauge, but
+# note it doesn't distinguish a prefill-type scheduler iteration from a
+# decode-type one (the raw scheduler log lines do — "Prefill batch" vs
+# "Decode batch" — this metric doesn't carry that label). Combined with the
+# 60s scrape floor below, a bench run shorter than ~2-3 min will likely land
+# zero or one sample in Grafana.
 metrics:
   enabled: true # build-order step 3, metric names confirmed against real /metrics output
   # Cluster-enforced floor: a Kyverno admission policy rejects VMServiceScrape

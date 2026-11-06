@@ -1,0 +1,53 @@
+{{- if .Values.benchmark.enabled }}
+{{- $comp := dict "ctx" . "component" "engine" }}
+{{- $fullname := include "sglang-inference.componentFullname" $comp }}
+{{- $jobName := printf "%s-bench-c%v-i%v-o%v" $fullname .Values.benchmark.concurrency .Values.benchmark.randomInputLen .Values.benchmark.randomOutputLen | trunc 63 | trimSuffix "-" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  labels:
+    {{- include "sglang-inference.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bench
+spec:
+  # one-shot: a failed sweep point should show up as a failed Job, not silently retry
+  # and mix a fresh attempt's results into what you think is one clean run
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "sglang-inference.labels" . | nindent 8 }}
+        app.kubernetes.io/component: bench
+    spec:
+      restartPolicy: Never
+      # deliberately NOT scheduled onto the GPU node pool (same reasoning as
+      # router/gateway in values.yaml) — this is a pure network client, giving
+      # it the GPU-node toleration would let it compete with the engine for
+      # CPU/memory on the one node you're trying to measure cleanly
+      containers:
+        - name: bench
+          image: "{{ .Values.benchmark.image.repository }}:{{ .Values.benchmark.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          # ships inside the sglang image — same image as the engine, no separate build.
+          # VERIFY these flag names against this version before trusting them:
+          #   kubectl run -it --rm bench-check --image=docker.io/lmsysorg/sglang:v0.5.22 \
+          #     -- python3 -m sglang.bench_serving --help
+          command: ["python3", "-m", "sglang.bench_serving"]
+          args:
+            - "--backend"
+            - {{ .Values.benchmark.backend | quote }}
+            - "--base-url"
+            - "http://{{ $fullname }}-headless:{{ .Values.engine.port }}"
+            - "--dataset-name"
+            - "random"
+            - "--random-input-len"
+            - {{ .Values.benchmark.randomInputLen | quote }}
+            - "--random-output-len"
+            - {{ .Values.benchmark.randomOutputLen | quote }}
+            - "--num-prompts"
+            - {{ .Values.benchmark.numPrompts | quote }}
+            - "--max-concurrency"
+            - {{ .Values.benchmark.concurrency | quote }}
+          resources:
+            {{- toYaml .Values.benchmark.resources | nindent 12 }}
+{{- end }}
