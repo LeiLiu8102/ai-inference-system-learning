@@ -92,7 +92,15 @@ Plateau busbw ≈ **3.86-3.89 GB/s** at large message sizes. Avg bus bandwidth (
 
 This is a real, measured reason — not just speculation — for why **TP=4's TTFT was worse than TP=2's at c=64** in Experiment 1 (181.84ms vs 141.25ms): TP=4's all-reduces are moving through a genuinely slower (not just "more hops of the same speed") communication path than TP=2's.
 
-**Connects to Experiment 1 (TODO — reconcile the TP=2 c=256 TPOT gap):** per-layer communication byte count is `batch_size * seq_len * hidden_size * 2` bytes per all-reduce, 2 all-reduces/layer, 32 layers, hidden_size=4096 for this model. At TP=2 c=256, the achieved average concurrency was 205.64 (Experiment 1) — use that as the decode-step batch size, seq_len=1 for a decode step, to get the per-all-reduce payload, look up the matching busbw bucket above, and multiply out across 64 all-reduces (2 × 32 layers) to estimate total communication time per decode step. Compare that estimate against the measured TPOT (92.64ms) to see how much of the TP=2 slowdown at high concurrency is explained by communication alone vs. something else.
+**Connects to Experiment 1 — reconciling the TP=2 c=256 TPOT gap:** per-layer communication byte count is `batch_size * seq_len * hidden_size * 2` bytes per all-reduce, 2 all-reduces/layer, 32 layers, hidden_size=4096 for this model.
+
+- Payload per all-reduce: use Experiment 1's measured *achieved* average concurrency (205.64, sglang's own `Concurrency` field, not the `--max-concurrency=256` setting) as the decode-step batch size, seq_len=1 for a decode step → `205.64 * 1 * 4096 * 2 bytes ≈ 1.68 MB`.
+- Time per all-reduce: 1.68MB falls between the 1MB (4.37 GB/s) and 8MB (4.57 GB/s) busbw buckets measured above — interpolate to **~4.4 GB/s**. Using busbw (not algbw) here is the point: busbw already folds in the ring algorithm's `2(N-1)/N` correction, so `time = payload / busbw` is directly the wall-clock cost of one all-reduce, no extra factor needed. `1.68MB / 4.4GB/s ≈ 0.38ms`.
+- All-reduces per decode step: 2/layer × 32 layers = 64.
+- Estimated communication time per decode step: `64 × 0.38ms ≈ 24.5ms`.
+- Against the measured TPOT (92.64ms, ≈ one decode step in steady state): communication explains **≈ 26%** of it. The remaining ~75% (~68ms) isn't communication — likely compute/memory-bandwidth limits on the GPU itself, sglang-side scheduling, and/or a fixed per-call tax from 64 kernel launches (Experiment 2's log shows these going through the `SHM/direct` NCCL fallback path, not direct P2P, which likely carries fixed per-hop overhead beyond pure bandwidth).
+
+Caveats on this estimate, not yet tightened: (1) 205.64 is a run-average concurrency, actual per-step batch size fluctuates; (2) the 1MB-8MB busbw interpolation is linear, not measured at exactly 1.68MB — could re-run `nccl-tests` with `-b`/`-e` bracketing this size directly instead of interpolating; (3) TPOT ≈ one decode step is an approximation, not an exact equivalence. Net conclusion: communication is a real but minority contributor to the TP=2 c=256 TPOT regression — the original "no NVLink → comm tax" hypothesis (Experiment 1, line 14) is only partially right; something else (likely compute/scheduling-bound) accounts for most of the slowdown and hasn't been identified yet.
 
 ## Experiment 3 — Expert Parallelism (EP)
 
@@ -116,5 +124,6 @@ The chart currently only wires `--tp-size`/`--dp-size` into `statefulset.yaml` (
 - [x] Confirm `tpSize`/GPU-request pairing doesn't collide with the time-slicing risk noted in NOTES.txt (verify `nvidia-smi -L` UUIDs differ across ranks)
 - [x] Exp 1 — TP=1/2/4 sweep
 - [x] Exp 2 — nccl-tests busbw vs PCIe theoretical (2-GPU and 4-GPU both done)
+- [x] Exp 2 — reconcile TP=2 c=256 TPOT gap against measured busbw (communication ≈26% of TPOT, majority still unexplained — see analysis under Exp 2)
 - [ ] Exp 3 — EP: moved to [ep-benchmark-experiments.md](ep-benchmark-experiments.md), see that file's own Open items
 - [ ] Exp 4 — PP=2/4 sweep against Exp 1's exact bench config/concurrency points; needs `--pp-size` wired into `statefulset.yaml` first (not yet added, only `tp-size`/`dp-size` are)
