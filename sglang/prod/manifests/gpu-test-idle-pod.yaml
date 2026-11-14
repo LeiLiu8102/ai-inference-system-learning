@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-test
+  namespace: my-namespace
+  labels:
+    app: gpu-test
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    example.com/instancegroup: gpu-node-pool
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: kserve-gpu-g5
+      effect: NoSchedule
+  containers:
+    - name: sglang
+      image: docker.io/lmsysorg/sglang:v0.5.22
+      imagePullPolicy: Always
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "16"
+          memory: 48Gi
+          nvidia.com/gpu: "4"
+        limits:
+          cpu: "32"
+          memory: 96Gi
+          nvidia.com/gpu: "4"
+      volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 10Gi

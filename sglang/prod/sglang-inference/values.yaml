@@ -12,24 +12,40 @@ image:
   pullPolicy: IfNotPresent
 
 model:
-  # Community re-upload of meta-llama/Meta-Llama-3-8B-Instruct — identical
-  # weights/config.json (same architecture constants as
-  # inference-arithmetic-cheatsheet.md: 32 layers, 8 KV heads, ~8.03B params),
-  # but ungated, so no HF token/license-approval wait. Switch to the official
-  # meta-llama repo + hfTokenSecretName below once your access request clears,
-  # if you want the canonical source instead.
-  path: NousResearch/Meta-Llama-3-8B-Instruct
+  # Parallelism/ep-benchmark-experiments.md switches the model to a MoE
+  # architecture — plain TP (Parallelism/benchmark-experiments.md Exp 1) and
+  # EP shard differently, so the dense Llama-3-8B used there can't exercise
+  # --ep-size at all. Two earlier attempts failed for unrelated reasons:
+  # (1) Mixtral-8x7B-AWQ (8 experts, ~24GB weights) — its ~11.6GB/GPU
+  # footprint at tpSize=2 left too little headroom for decode CUDA graph
+  # capture (bs up to 512), repeated CUDA-level kills (illegal memory access
+  # / OOM) even after dropping memFractionStatic. (2) Qwen1.5-MoE-A2.7B-Chat
+  # with the GPTQ-Int4 quant — a real sglang v0.5.22 loader bug, not a memory
+  # issue: that checkpoint packs a (zero-valued, architecturally absent) bias
+  # tensor per expert's down_proj, and qwen2_moe.py's load_weights() only
+  # skips "extra GPTQ bias" in its *non*-expert weight-mapping branches —
+  # the expert_params_mapping branch has no such guard, so it crashed with
+  # `KeyError: 'model.layers.0.mlp.experts.w2_bias'` on every rank. Settled
+  # on the unquantized BF16 Qwen1.5-MoE-A2.7B-Chat checkpoint instead: same
+  # small architecture (60 experts, top-4 routing + 1 shared expert, 14.3B
+  # total params but only ~2.7B activated/token), ~28.6GB total in BF16, but
+  # EP at tpSize=2 only needs ~14.3GB/GPU for the expert shard — comfortably
+  # under 24GB with headroom for KV cache + graph capture, and sidesteps the
+  # GPTQ loader bug entirely. 60 experts divides evenly by epSize ∈ {2, 4},
+  # matching the sweep in ep-benchmark-experiments.md. Swap back to the dense
+  # Llama-3-8B path (benchmark-experiments.md) when not running the EP
+  # experiments.
+  path: Qwen/Qwen1.5-MoE-A2.7B-Chat
   # Only used if the model path above is gated — leave blank for the
   # NousResearch mirror. See statefulset.yaml: HF_TOKEN env is only injected
   # when this is set.
   hfTokenSecretName: ""
   hfTokenSecretKey: token
   # Quantization method flag, forwarded as `--quantization` when set (see
-  # statefulset.yaml). Leave blank for unquantized BF16 weights. For a
-  # pre-quantized AWQ repo (e.g. bartowski/Meta-Llama-3-8B-Instruct-AWQ), use
-  # "awq_marlin" — the Marlin kernel path, which targets Ampere+ (A10G is
-  # sm_86) and is the fast path for W4A16; plain "awq" uses an older,
-  # slower dequant kernel.
+  # statefulset.yaml). Blank: this checkpoint is unquantized BF16 (see
+  # model.path comment for why the GPTQ-Int4 variant was dropped) and its
+  # EP-sharded per-GPU footprint already fits comfortably in 24GB without
+  # quantization.
   quantization: ""
 
 # This node is tainted/labeled by the platform as a shared kserve-inference GPU
@@ -48,15 +64,48 @@ engine:
   enabled: true
   port: 30000
   replicaCount: 1 # single replica so bench client traffic has nowhere else to land — ignored once hpa.enabled (HPA owns replica count)
-  # TP sweep point 1: tpSize=2 — must match engine.resources.*.nvidia.com/gpu below,
-  # or sglang's --tp-size requests more ranks than the Pod actually gets scheduled.
-  tpSize: 2
-  # 0.85 OOM'd at tpSize=2 during decode CUDA graph capture (bs up to 512): custom
-  # allreduce setup failed (no CUDA P2P between these two A10Gs), falling back to
-  # NCCL, whose comm buffers + the graph capture workspace no longer fit in the
-  # ~15% per-GPU headroom left after weights+KV cache. Dropped to 0.80 to free
-  # that headroom while keeping cuda_graph_max_bs_decode at 512 (same full-range
-  # coverage as the tpSize=1 baseline, for a clean comparison).
+  # ep-benchmark-experiments.md Exp 1 sweep point 2: epSize=4 (epSize=2 done
+  # — epSize=1 skipped, all 60 experts would need to fit on one A10G) —
+  # tpSize == epSize below, must match engine.resources.*.nvidia.com/gpu, or
+  # sglang's --tp-size/--ep-size requests more ranks than the Pod actually
+  # gets scheduled.
+  tpSize: 4
+  # sglang's native data parallelism (--dp-size): replicates the whole model
+  # (including attention) dpSize times *inside this one Pod*, each replica
+  # still sharded tpSize-way by TP. sglang round-robins/shortest-queues
+  # requests across the dp ranks internally — this is NOT the same as scaling
+  # engine.replicaCount (that's independent Pods behind the router instead).
+  # Total GPUs needed = tpSize * dpSize, and engine.resources.*.nvidia.com/gpu
+  # below must be bumped to match, same failure mode as the tpSize comment
+  # above. Leave at 1 to keep DP disabled (sglang forces enable_dp_attention
+  # off when dp_size==1 regardless of this value).
+  dpSize: 1
+  # Only meaningful once dpSize > 1. round_robin is sglang's default; try
+  # shortest_queue if dp ranks end up unevenly loaded.
+  loadBalanceMethod: round_robin
+  # ep-benchmark-experiments.md Exp 1: sglang's expert parallelism
+  # (--ep-size). Each of the epSize ranks holds a disjoint subset of experts
+  # in full (not a slice of every expert, unlike TP) and tokens are
+  # dispatched/combined to their routed expert's rank via all-to-all.
+  # Attention is unaffected by this value — it keeps running as plain TP
+  # across tpSize ranks (see statefulset.yaml / attn_dp_size derivation).
+  # Exp 1 sets epSize == tpSize so moe_tp_size (= tp_size // ep_size //
+  # moe_dp_size) comes out to 1 — experts are pure-EP-sharded with no
+  # additional TP-slicing of any single expert. Leave at 1 to keep EP
+  # disabled. Sweep point 2 (this run): epSize=4. Total GPUs needed =
+  # max(tpSize, epSize) since EP reuses the same ranks as TP, not additional
+  # ones.
+  epSize: 4
+  # 0.85 OOM'd at tpSize=2 during decode CUDA graph capture (bs up to 512) in
+  # benchmark-experiments.md Exp 1 (dense Llama-3-8B): custom allreduce setup
+  # failed (no CUDA P2P between these two A10Gs), falling back to NCCL, whose
+  # comm buffers + the graph capture workspace no longer fit in the ~15%
+  # per-GPU headroom left after weights+KV cache. 0.80 worked there and is
+  # carried over here — Mixtral-8x7B-AWQ (tried first for this EP run) needed
+  # much more headroom than that even at 0.70 and kept crashing during decode
+  # CUDA graph capture (CUDA "illegal memory access" / OOM kills), which is
+  # why the model was switched to the much smaller Qwen1.5-MoE-A2.7B-GPTQ-Int4
+  # above instead of continuing to fight memFractionStatic down.
   memFractionStatic: "0.80"
   # Default decode CUDA graph capture only covers batch sizes up to 48
   # (confirmed via server_args dump: bs=[1,2,4,8,12,16,24,32,40,48]). Any
@@ -69,15 +118,24 @@ engine:
   # Set to cover the full concurrency sweep range so the knee (if still
   # present) can be attributed to physics, not graph-capture boundary.
   cudaGraphMaxBsDecode: 512
+  # The first ep-benchmark-experiments.md Exp 1 attempt (Mixtral-8x7B-AWQ)
+  # OOM'd during prefill CUDA graph capture (default covers num_tokens up to
+  # 4096, too much workspace for what was left after that model's weights +
+  # KV cache). Now running the much smaller Qwen1.5-MoE-A2.7B-Chat BF16
+  # instead (see model.path comment), but keeping this disabled anyway since
+  # this bench config is decode-heavy (randomInputLen=20, randomOutputLen=500)
+  # — prefill performance isn't what's under test, so there's no reason to
+  # pay for its graph capture either way.
+  disablePrefillCudaGraph: true
   resources:
     requests:
-      cpu: "16"
-      memory: 64Gi
-      nvidia.com/gpu: "2"
-    limits:
       cpu: "32"
-      memory: 96Gi
-      nvidia.com/gpu: "2"
+      memory: 128Gi
+      nvidia.com/gpu: "4"
+    limits:
+      cpu: "44"
+      memory: 160Gi
+      nvidia.com/gpu: "4"
   shmSizeLimit: 10Gi
 
 # One-shot load-test Job (templates/engine/bench-job.yaml) for the Week 15/16
@@ -90,7 +148,7 @@ engine:
 # upgrade to the next one. Capture `kubectl logs` for each point immediately
 # after it completes, before moving on — don't rely on it still being there.
 benchmark:
-  enabled: true
+  enabled: false
   image:
     repository: docker.io/lmsysorg/sglang
     tag: v0.5.22
@@ -98,6 +156,8 @@ benchmark:
   # numPrompts scaled with concurrency to match the original Exp1 methodology
   # (Quantization/results/experiment1-tpot-vs-concurrency-decodeheavy.csv) —
   # needs to sustain the target concurrency for a while, not just burst it once.
+  # ep-benchmark-experiments.md Exp 1, epSize=4 sweep, point 3 (final): c=256
+  # (numPrompts=512). c=1 and c=64 done — this completes the sweep.
   concurrency: 256
   numPrompts: 512
   # output_len >> input_len on purpose (not "kept small" as before): at

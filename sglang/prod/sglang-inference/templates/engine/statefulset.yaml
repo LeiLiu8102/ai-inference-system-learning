@@ -53,6 +53,16 @@ spec:
             - {{ .Values.engine.port | quote }}
             - "--tp-size"
             - {{ .Values.engine.tpSize | quote }}
+            {{- if gt (.Values.engine.dpSize | int) 1 }}
+            - "--dp-size"
+            - {{ .Values.engine.dpSize | quote }}
+            - "--load-balance-method"
+            - {{ .Values.engine.loadBalanceMethod | quote }}
+            {{- end }}
+            {{- if gt (.Values.engine.epSize | int) 1 }}
+            - "--ep-size"
+            - {{ .Values.engine.epSize | quote }}
+            {{- end }}
             - "--mem-fraction-static"
             - {{ .Values.engine.memFractionStatic | quote }}
             {{- if .Values.model.quantization }}
@@ -62,6 +72,9 @@ spec:
             {{- if .Values.engine.cudaGraphMaxBsDecode }}
             - "--cuda-graph-max-bs-decode"
             - {{ .Values.engine.cudaGraphMaxBsDecode | quote }}
+            {{- end }}
+            {{- if .Values.engine.disablePrefillCudaGraph }}
+            - "--disable-prefill-cuda-graph"
             {{- end }}
             {{- if .Values.metrics.enabled }}
             - "--enable-metrics"

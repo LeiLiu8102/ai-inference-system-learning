@@ -10,7 +10,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: nccl-test-2gpu
+  name: nccl-test-4gpu
   labels:
     app.kubernetes.io/component: nccl-test
 spec:
@@ -36,14 +36,22 @@ spec:
             - |
               echo "=== GPU identity ==="; nvidia-smi -L
               echo "=== topology ==="; nvidia-smi topo -m
-              echo "=== all_reduce_perf, 2 GPUs in-process ==="
-              /opt/nccl-tests/build/all_reduce_perf -b 8 -e 1G -f 2 -g 2
+              echo "=== all_reduce_perf, 4 GPUs in-process ==="
+              NCCL_DEBUG=INFO /opt/nccl-tests/build/all_reduce_perf -b 8 -e 1G -f 2 -g 4
           resources:
             requests:
-              cpu: "4"
-              memory: 8Gi
-              nvidia.com/gpu: "2"
-            limits:
               cpu: "8"
               memory: 16Gi
-              nvidia.com/gpu: "2"
+              nvidia.com/gpu: "4"
+            limits:
+              cpu: "16"
+              memory: 32Gi
+              nvidia.com/gpu: "4"
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 4Gi
